@@ -42,7 +42,7 @@ def test_gui_serves_dashboard_and_gates_unverified_partial_gpu(tmp_path: Path) -
     app.state.controller.capabilities["gpu"]["available"] = True
     app.state.controller.capabilities["gpu"]["partial_compute_verified"] = False
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     html = client.get("/")
     assert html.status_code == 200 and "OBLITERATUS Swarm" in html.text
 

@@ -97,7 +97,7 @@ def test_full_two_host_tournament_restart_and_reload(tmp_path: Path) -> None:
     try:
         # 1. Author and sign .oblit through Organizer GUI API.
         gui_app = create_gui_app(tmp_path / "organizer-desktop")
-        gui_client = TestClient(gui_app)
+        gui_client = TestClient(gui_app, base_url="http://127.0.0.1")
 
         prev = gui_client.post(
             "/api/author/preview",
@@ -141,7 +141,7 @@ def test_full_two_host_tournament_restart_and_reload(tmp_path: Path) -> None:
         assert oblit_file.stat().st_size < 32_768
 
         # 2. Fresh researcher opens the exact signed .oblit via GUI API.
-        res_gui = TestClient(create_gui_app(tmp_path / "researcher-desktop"))
+        res_gui = TestClient(create_gui_app(tmp_path / "researcher-desktop"), base_url="http://127.0.0.1")
         opened = res_gui.post("/api/study/open", json={"path": str(oblit_file)})
         assert opened.status_code == 200
         assert opened.json()["requirements"]["partition_count"] == 2

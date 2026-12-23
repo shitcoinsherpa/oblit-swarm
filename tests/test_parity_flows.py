@@ -354,7 +354,7 @@ def test_e2e_dynamic_multiwave_bayesian_with_multitoken_gen_eval_and_gui_report(
 
         # Verify GUI report proxy endpoints work cleanly against live coordinator.
         gui_app = create_gui_app(tmp_path / "gui-bayes", initial_oblit=oblit)
-        gc = TestClient(gui_app)
+        gc = TestClient(gui_app, base_url="http://127.0.0.1")
         assert gc.get("/api/report").status_code == 200
         assert "<svg" in gc.get("/api/report.html").text
         assert "refusal_rate" in gc.get("/api/report.csv").text

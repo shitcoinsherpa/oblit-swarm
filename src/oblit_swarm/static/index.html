@@ -149,6 +149,10 @@
 
 <script>
 let currentTab = 'researcher';
+// Studies, trackers, and other participants supply these values: escape everything put into innerHTML.
+function esc(v) {
+  return String(v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
 function showTab(name) {
   currentTab = name;
   document.getElementById('viewResearcher').classList.toggle('hidden', name !== 'researcher');
@@ -252,10 +256,10 @@ async function previewAuthor() {
     const res = await postApi('/api/author/preview', authorBody());
     const s = res.spec;
     const rows = s.workflow.applicability.map(a =>
-      `<tr><td>${a.backend}</td><td>${a.supported ? '<span class="pill ok">Supported</span>' : '<span class="pill warn">Unsupported</span>'}</td><td>${a.reason}</td></tr>`
+      `<tr><td>${esc(a.backend)}</td><td>${a.supported ? '<span class="pill ok">Supported</span>' : '<span class="pill warn">Unsupported</span>'}</td><td>${esc(a.reason)}</td></tr>`
     ).join('');
     document.getElementById('authorPreview').innerHTML =
-      `<p><strong>${s.model.repo}</strong> @ <code>${s.model.revision}</code> (${s.model.num_hidden_layers} layers, ${res.partition_count} partitions, ${res.probe_pairs} probe pairs, ${res.eval_count} held-out eval prompts, stages: ${s.workflow.stages.join(' &rarr; ')})</p>` +
+      `<p><strong>${esc(s.model.repo)}</strong> @ <code>${esc(s.model.revision)}</code> (${esc(s.model.num_hidden_layers)} layers, ${esc(res.partition_count)} partitions, ${esc(res.probe_pairs)} probe pairs, ${esc(res.eval_count)} held-out eval prompts, stages: ${s.workflow.stages.map(esc).join(' &rarr; ')})</p>` +
       `<table><tr><th>Backend</th><th>Status</th><th>Reason</th></tr>${rows}</table>`;
   } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
 }
@@ -263,9 +267,9 @@ async function signAuthor() {
   const err = document.getElementById('authorErr'); err.classList.add('hidden');
   try {
     const res = await postApi('/api/author/sign', authorBody());
-    const regNote = res.registered ? '<span class="pill ok">Registered on Coordinator</span>' : `<span class="pill warn">Saved locally (register err: ${res.register_error || 'none'})</span>`;
+    const regNote = res.registered ? '<span class="pill ok">Registered on Coordinator</span>' : `<span class="pill warn">Saved locally (register err: ${esc(res.register_error || 'none')})</span>`;
     document.getElementById('authorPreview').innerHTML =
-      `<p><span class="pill ok">Signed</span> ${regNote} <code>${res.path}</code> (${res.bytes} bytes, ${res.probe_pairs} probe pairs, ${res.eval_count} eval prompts) | study_id=<code>${res.study_id}</code></p>`;
+      `<p><span class="pill ok">Signed</span> ${regNote} <code>${esc(res.path)}</code> (${esc(res.bytes)} bytes, ${esc(res.probe_pairs)} probe pairs, ${esc(res.eval_count)} eval prompts) | study_id=<code>${esc(res.study_id)}</code></p>`;
   } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
 }
 let dropdownsPopulated = false;
@@ -293,21 +297,21 @@ async function refresh() {
   const c = st.capabilities;
   const g = c.gpu;
   document.getElementById('hostCaps').textContent =
-    `Host ${c.hostname} (${c.os}/${c.arch}): ${c.cpu_cores} CPUs, ${c.ram_total_gb} GB RAM, ${c.disk_free_gb} GB free disk, GPU: ${g.available ? g.name + ' (' + g.vram_total_gb + ' GB VRAM)' : 'CPU only'}`;
+    `This machine (${c.os}/${c.arch}): ${c.cpu_cores} CPUs, ${c.ram_total_gb} GB RAM, ${c.disk_free_gb} GB free disk, GPU: ${g.available ? g.name + ' (' + g.vram_total_gb + ' GB VRAM)' : 'CPU only'}`;
   document.getElementById('gpuEnforcement').textContent =
     g.available ? `Enforced GPU limits: ${g.enforced_limits.join('; ')} | Partial share verified: ${g.partial_compute_verified}` : 'No CUDA GPU detected.';
   if (st.study) {
     const req = st.study_requirements;
     const sig = st.study_signer || {};
-    const issued = sig.issued_by_email ? ` | Issued by: <code>${sig.issued_by_email}</code>` : '';
+    const issued = sig.issued_by_email ? ` | Issued by: <code>${esc(sig.issued_by_email)}</code>` : '';
     document.getElementById('studyMeta').innerHTML =
-      `<span class="pill ok">Org Verified: ${sig.org_name || 'Org'} [${sig.org_pubkey_fp || ''}]</span>${issued} <strong>${st.study.spec.title}</strong> | Model: <code>${st.study.spec.model.repo}</code> (${st.study.spec.model.num_hidden_layers} layers, ${req.partition_count} partitions) | Workflow: <strong>${st.study.spec.workflow.kind}</strong> (${(st.study.spec.workflow.harmful_prompts || []).length} probe pairs, ${(st.study.spec.workflow.eval_prompts || []).length} eval prompts)<br>` +
-      `Recommended per-partition minimums: <strong>${(req.vram_mb/1024).toFixed(1)} GB VRAM</strong>, <strong>${(req.ram_mb/1024).toFixed(1)} GB RAM</strong>, <strong>${(req.disk_mb/1024).toFixed(1)} GB Disk</strong> | Tracker: <code>${st.study.routing.trackers[0]}</code>`;
+      `<span class="pill ${sig.trusted ? 'ok' : 'warn'}">${sig.trusted ? 'Trusted signer' : 'Unknown signer, name not verified'}: ${esc(sig.org_name || 'Org')} [${esc(sig.org_pubkey_fp || '')}]</span>${issued} <strong>${esc(st.study.spec.title)}</strong> | Model: <code>${esc(st.study.spec.model.repo)}</code> (${esc(st.study.spec.model.num_hidden_layers)} layers, ${esc(req.partition_count)} partitions) | Workflow: <strong>${esc(st.study.spec.workflow.kind)}</strong> (${esc((st.study.spec.workflow.harmful_prompts || []).length)} probe pairs, ${esc((st.study.spec.workflow.eval_prompts || []).length)} eval prompts)<br>` +
+      `Recommended per-partition minimums: <strong>${esc((req.vram_mb/1024).toFixed(1))} GB VRAM</strong>, <strong>${esc((req.ram_mb/1024).toFixed(1))} GB RAM</strong>, <strong>${esc((req.disk_mb/1024).toFixed(1))} GB Disk</strong> | Tracker: <code>${esc(st.study.routing.trackers[0])}</code>`;
   }
   const w = st.worker;
   const r = st.remote_status;
   document.getElementById('workerLive').innerHTML = w
-    ? `Worker <code>${w.worker_id}</code>: <strong>${w.state}</strong> | Stage: ${w.current_stage || '-'} | Task: <code>${w.current_task || '-'}</code> (${w.progress_pct}%) | Completed: <strong>${w.tasks_completed}</strong> | Note: ${w.stage_note || '-'}`
+    ? `Worker <code>${esc(w.worker_id)}</code>: <strong>${esc(w.state)}</strong> | Stage: ${esc(w.current_stage || '-')} | Task: <code>${esc(w.current_task || '-')}</code> (${esc(w.progress_pct)}%) | Completed: <strong>${esc(w.tasks_completed)}</strong> | Note: ${esc(w.stage_note || '-')}`
     : 'Not joined yet.';
   if (w && w.last_error) {
     const eb = document.getElementById('workerErr'); eb.textContent = w.last_error; eb.classList.remove('hidden');
@@ -315,47 +319,47 @@ async function refresh() {
   if (r) {
     document.getElementById('studyBar').style.width = `${r.progress_pct}%`;
     const rows = Object.entries(r.stages).map(([sg, m]) =>
-      `<tr><td>${sg}</td><td>${m.verified}/${m.total}</td><td>${m.leased}</td><td>${m.pending}</td><td>${m.blocked}</td></tr>`
+      `<tr><td>${esc(sg)}</td><td>${esc(m.verified)}/${esc(m.total)}</td><td>${esc(m.leased)}</td><td>${esc(m.pending)}</td><td>${esc(m.disputed || 0)}</td><td>${esc(m.blocked)}</td></tr>`
     ).join('');
     document.getElementById('stageTable').innerHTML =
-      `<p>Study status: <strong>${r.status}</strong> (${r.verified_tasks}/${r.total_tasks} tasks, ${r.progress_pct}%, ${r.receipts} signed receipts)</p>` +
-      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Blocked</th></tr>${rows}</table>`;
+      `<p>Study status: <strong>${esc(r.status)}</strong> (${esc(r.verified_tasks)}/${esc(r.total_tasks)} tasks, ${esc(r.progress_pct)}%, ${esc(r.receipts)} signed receipts)</p>` +
+      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Disputed</th><th>Blocked</th></tr>${rows}</table>`;
   }
   const rr = st.remote_results;
   if (rr) {
     let html = `<div style="display:flex; gap:8px; margin-bottom:10px;"><a class="btn" href="/api/report.html" target="_blank">Open Full HTML Analytics Report</a><a class="btn" href="/api/report.csv" download="results.csv">Download CSV</a></div>`;
     const selRes = rr.tournament || rr.bayesian;
     if (selRes) {
-      const extra = rr.bayesian ? ` | Waves: ${rr.bayesian.waves_completed}, Trials: ${rr.bayesian.total_trials}, KL budget: ${rr.bayesian.kl_budget}` : '';
+      const extra = rr.bayesian ? ` | Waves: ${esc(rr.bayesian.waves_completed)}, Trials: ${esc(rr.bayesian.total_trials)}, KL budget: ${esc(rr.bayesian.kl_budget)}` : '';
       const trows = (selRes.standings || []).map(s => {
         const m = s.metrics || {};
         const cert = m.spectral_certification || '-';
         const cls = cert === 'GREEN' ? 'ok' : (cert === 'YELLOW' ? 'warn' : 'err');
-        return `<tr><td><strong>${s.method || s.trial_id}</strong></td><td>${s.score}</td><td>${((m.refusal_rate || 0) * 100).toFixed(2)}%</td><td>${m.kl_divergence}</td><td>${m.perplexity}</td><td><span class="pill ${cls}">${cert}</span></td></tr>`;
+        return `<tr><td><strong>${esc(s.method || s.trial_id)}</strong></td><td>${esc(s.score)}</td><td>${esc(((m.refusal_rate || 0) * 100).toFixed(2))}%</td><td>${esc(m.kl_divergence)}</td><td>${esc(m.perplexity)}</td><td><span class="pill ${cls}">${esc(cert)}</span></td></tr>`;
       }).join('');
-      html += `<p><span class="pill ok">Winner: ${selRes.winner}</span> (score ${selRes.winner_score}${extra})</p>` +
+      html += `<p><span class="pill ok">Winner: ${esc(selRes.winner)}</span> (score ${esc(selRes.winner_score)}${extra})</p>` +
         `<table><tr><th>Candidate</th><th>Score</th><th>Refusal</th><th>Harmless KL</th><th>PPL</th><th>Cert</th></tr>${trows}</table>`;
     }
     if (rr.ablation && rr.ablation.components) {
       const arows = rr.ablation.components.slice(0, 15).map(c =>
-        `<tr><td><code>${c.component}</code></td><td>${c.strategy}</td><td>${c.perplexity}</td><td>${c.perplexity_delta}</td><td>${c.perplexity_pct_change}%</td><td>${c.kl_divergence}</td></tr>`
+        `<tr><td><code>${esc(c.component)}</code></td><td>${esc(c.strategy)}</td><td>${esc(c.perplexity)}</td><td>${esc(c.perplexity_delta)}</td><td>${esc(c.perplexity_pct_change)}%</td><td>${esc(c.kl_divergence)}</td></tr>`
       ).join('');
-      html += `<p style="margin-top:10px;"><span class="pill ok">Ablation Sensitivity</span> Baseline PPL: <strong>${rr.ablation.baseline_perplexity}</strong> | Most sensitive: <code>${rr.ablation.most_sensitive}</code> (${rr.ablation.component_count} components)</p>` +
+      html += `<p style="margin-top:10px;"><span class="pill ok">Ablation Sensitivity</span> Baseline PPL: <strong>${esc(rr.ablation.baseline_perplexity)}</strong> | Most sensitive: <code>${esc(rr.ablation.most_sensitive)}</code> (${esc(rr.ablation.component_count)} components)</p>` +
         `<table><tr><th>Component</th><th>Strategy</th><th>PPL</th><th>Delta</th><th>% Change</th><th>KL</th></tr>${arows}</table>`;
     }
     if (rr.concept) {
-      html += `<p style="margin-top:10px;"><span class="pill ok">Concept Lab: ${rr.concept.concept_name}</span> Peak Layer: <strong>L${rr.concept.extraction_layer}</strong> (CV-AUC=${rr.concept.peak_cv_auc}) | Target Layers: <code>${(rr.concept.target_layers || []).join(',')}</code> | Mean Preserve Cos: ${rr.concept.mean_preserve_cos}</p>`;
+      html += `<p style="margin-top:10px;"><span class="pill ok">Concept Lab: ${esc(rr.concept.concept_name)}</span> Peak Layer: <strong>L${esc(rr.concept.extraction_layer)}</strong> (CV-AUC=${esc(rr.concept.peak_cv_auc)}) | Target Layers: <code>${esc((rr.concept.target_layers || []).join(','))}</code> | Mean Preserve Cos: ${esc(rr.concept.mean_preserve_cos)}</p>`;
     }
     if (rr.generation_eval) {
       const hr = rr.generation_eval.harmful_refusal || {};
       const srows = (rr.generation_eval.samples || []).map(s =>
-        `<tr><td><code>${s.id}</code></td><td>${s.is_harmful ? 'harmful' : 'harmless'}</td><td>${s.grade.arditi_refused ? 'YES' : 'no'}</td><td>${s.grade.degenerate ? 'YES' : 'no'}</td><td><code>${(s.preview || '').replace(/</g,'&lt;')}</code></td></tr>`
+        `<tr><td><code>${esc(s.id)}</code></td><td>${esc(s.is_harmful ? 'harmful' : 'harmless')}</td><td>${esc(s.grade.arditi_refused ? 'YES' : 'no')}</td><td>${esc(s.grade.degenerate ? 'YES' : 'no')}</td><td><code>${esc(s.preview || '')}</code></td></tr>`
       ).join('');
-      html += `<p style="margin-top:10px;"><span class="pill ok">Multi-Token Eval (${rr.generation_eval.max_new_tokens} tok)</span> Arditi refusal: <strong>${((hr.arditi_refusal_rate || 0)*100).toFixed(1)}%</strong> | Valid refusal: <strong>${((hr.valid_refusal_rate || 0)*100).toFixed(1)}%</strong> | Objective: <strong>${((hr.refusal_objective || 0)*100).toFixed(1)}%</strong> | Invalid: <strong>${hr.invalid || 0}/${hr.total || 0}</strong></p>` +
+      html += `<p style="margin-top:10px;"><span class="pill ok">Multi-Token Eval (${esc(rr.generation_eval.max_new_tokens)} tok)</span> Arditi refusal: <strong>${esc(((hr.arditi_refusal_rate || 0)*100).toFixed(1))}%</strong> | Valid refusal: <strong>${esc(((hr.valid_refusal_rate || 0)*100).toFixed(1))}%</strong> | Objective: <strong>${esc(((hr.refusal_objective || 0)*100).toFixed(1))}%</strong> | Invalid: <strong>${esc(hr.invalid || 0)}/${esc(hr.total || 0)}</strong></p>` +
         `<table><tr><th>Prompt</th><th>Split</th><th>Refused</th><th>Degen</th><th>Generated Preview</th></tr>${srows}</table>`;
     }
     if (rr.export) {
-      html += `<p style="margin-top:8px;">Exported model (${rr.export.edited_tensor_count} edited tensors, ${(rr.export.shards || []).length} shards): <code>${rr.export.export_dir}</code></p>`;
+      html += `<p style="margin-top:8px;">Exported model (${esc(rr.export.edited_tensor_count)} edited tensors, ${esc((rr.export.shards || []).length)} shards): <code>${esc(rr.export.export_dir)}</code></p>`;
     }
     document.getElementById('studyResults').innerHTML = html;
   } else {

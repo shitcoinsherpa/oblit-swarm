@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import platform
 import shutil
-import socket
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -78,7 +77,6 @@ def detect_host_capabilities(cache_dir: Path | None = None) -> dict[str, Any]:
         pass
 
     return {
-        "hostname": socket.gethostname(),
         "os": platform.system(),
         "arch": platform.machine(),
         "cpu_cores": cpu_count,

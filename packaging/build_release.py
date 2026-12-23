@@ -72,7 +72,7 @@ if ($env:OBLIT_PYTHON -and (Test-Path $env:OBLIT_PYTHON)) {
                 $TorchPkg = "torch==2.14.1+cu126"
             }
         }
-        & uv pip install --python $VenvPy --extra-index-url $TorchIdx --index-strategy unsafe-best-match $Wheel.FullName $TorchPkg transformers accelerate safetensors numpy
+        & uv pip install --python $VenvPy --extra-index-url $TorchIdx --index-strategy unsafe-best-match $Wheel.FullName $TorchPkg 'transformers>=5.14.1,<6' accelerate safetensors numpy
         # Strip upstream test modules (prevents test fixture credentials from ever shipping on disk).
         $SitePkgs = Join-Path $AppRoot "venv\Lib\site-packages"
         Get-ChildItem -Path $SitePkgs -Directory -Filter "tests" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -156,7 +156,7 @@ else
                 TORCH_PKG="torch==2.14.1+cu126"
             fi
         fi
-        uv pip install --python "$VENV_PY" --extra-index-url "$TORCH_IDX" --index-strategy unsafe-best-match "$WHEEL" "$TORCH_PKG" transformers accelerate safetensors numpy
+        uv pip install --python "$VENV_PY" --extra-index-url "$TORCH_IDX" --index-strategy unsafe-best-match "$WHEEL" "$TORCH_PKG" "transformers>=5.14.1,<6" accelerate safetensors numpy
         find "$APP_ROOT/venv" -type d -name tests -path '*/site-packages/*' -exec rm -rf {} + 2>/dev/null || true
         printf '%s\n' "$WHEEL_HASH" > "$STAMP_FILE"
     elif [ "$INSTALLED_HASH" != "$WHEEL_HASH" ]; then

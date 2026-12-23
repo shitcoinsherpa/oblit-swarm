@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -17,6 +18,15 @@ from oblit_swarm.research_flows import generate_study_report, suggest_bayesian_w
 from oblit_swarm.spec import OblitStudy, verify_study
 
 RECEIPT_SIG_DOMAIN = "oblit.receipt.v1"
+WORKER_REQUEST_SIG_DOMAIN = "oblit.worker-request.v1"
+_PUBKEY_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _needed_slots(task: sqlite3.Row, receipt_count: int) -> int:
+    """Witness slots a task may fill; a dispute always leaves room for one more tie-breaker."""
+    if task["status"] == "disputed":
+        return max(task["witness_target"], receipt_count) + 1
+    return task["witness_target"]
 
 
 class CoordinatorStore:
@@ -125,10 +135,15 @@ class CoordinatorStore:
         limits: dict[str, Any],
     ) -> dict[str, Any]:
         """Auto-admit any worker by Ed25519 device key (zero pairing codes or approvals)."""
+        if not _PUBKEY_RE.fullmatch(pubkey):
+            raise ValueError("worker pubkey must be 64 lowercase hex characters")
         now = time.time()
         worker_id = pubkey[:16]
         with self._connect() as con:
             con.execute("BEGIN IMMEDIATE")
+            if con.execute("SELECT 1 FROM workers WHERE worker_id=? AND pubkey<>?", (worker_id, pubkey)).fetchone():
+                con.execute("ROLLBACK")
+                raise ValueError(f"worker_id already in use: {worker_id}")
             con.execute(
                 """INSERT INTO workers(worker_id, pubkey, host_id, display_name, capabilities_json, limits_json, last_seen_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -142,6 +157,13 @@ class CoordinatorStore:
             )
             con.execute("COMMIT")
         return {"worker_id": worker_id, "admitted": True}
+
+    def get_worker_pubkey(self, worker_id: str) -> str:
+        with self._connect() as con:
+            row = con.execute("SELECT pubkey FROM workers WHERE worker_id=?", (worker_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unregistered worker: {worker_id}")
+        return row["pubkey"]
 
     def reap_stale_leases(self, now: float | None = None) -> int:
         """Expire leases whose heartbeat stopped, returning those tasks to pending."""
@@ -240,7 +262,7 @@ class CoordinatorStore:
                     (study_id, tid),
                 ).fetchall()
 
-                needed_slots = row["witness_target"] + (1 if row["status"] == "disputed" else 0)
+                needed_slots = _needed_slots(row, len(prior_receipts))
                 if len(active_leases) + len(prior_receipts) >= needed_slots:
                     continue
 
@@ -269,7 +291,6 @@ class CoordinatorStore:
                    VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
                 (lease_id, study_id, best_row["task_id"], worker_id, w["host_id"], now, now),
             )
-            needed_slots = best_row["witness_target"] + (1 if best_row["status"] == "disputed" else 0)
             active_now = con.execute(
                 "SELECT COUNT(*) FROM leases WHERE study_id=? AND task_id=? AND active=1",
                 (study_id, best_row["task_id"]),
@@ -278,6 +299,7 @@ class CoordinatorStore:
                 "SELECT COUNT(*) FROM receipts WHERE study_id=? AND task_id=?",
                 (study_id, best_row["task_id"]),
             ).fetchone()[0]
+            needed_slots = _needed_slots(best_row, receipts_now)
             new_status = "leased" if (active_now + receipts_now >= needed_slots and best_row["status"] == "pending") else best_row["status"]
             con.execute(
                 "UPDATE tasks SET status=?, attempt_count=attempt_count+1, updated_at=? WHERE study_id=? AND task_id=?",
@@ -372,6 +394,19 @@ class CoordinatorStore:
             study_row = con.execute("SELECT oblit_json FROM studies WHERE study_id=?", (lease["study_id"],)).fetchone()
             study = OblitStudy.model_validate_json(study_row["oblit_json"])
             ver = study.spec.workflow.verification
+
+            # Each witness counts once. Without this, one worker could resubmit a single lease until
+            # it met the quorum alone. Late receipts from reaped leases are still welcome otherwise.
+            for prior in con.execute(
+                "SELECT worker_id, host_id FROM receipts WHERE study_id=? AND task_id=?",
+                (lease["study_id"], lease["task_id"]),
+            ).fetchall():
+                if prior["worker_id"] == lease["worker_id"]:
+                    con.execute("ROLLBACK")
+                    raise ValueError("worker already submitted a receipt for this task")
+                if ver.require_distinct_host and prior["host_id"] == lease["host_id"]:
+                    con.execute("ROLLBACK")
+                    raise ValueError("a worker on this host already submitted a receipt for this task")
 
             receipt_id = uuid.uuid4().hex
             con.execute("UPDATE leases SET active=0, progress_pct=100.0, last_heartbeat_at=? WHERE lease_id=?", (now, lease_id))
@@ -707,7 +742,6 @@ class CoordinatorStore:
             "receipts": receipt_count,
             "active_leases": [
                 {
-                    "lease_id": l["lease_id"],
                     "task_id": l["task_id"],
                     "worker_id": l["worker_id"],
                     "host_id": l["host_id"],

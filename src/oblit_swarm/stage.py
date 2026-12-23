@@ -13,6 +13,7 @@ from transformers import AutoConfig, AutoTokenizer, DynamicCache
 
 from oblit_swarm.resources import ComputePacer
 from oblit_swarm.spec import OblitStudy
+from oblit_swarm.workflows import SUPPORTED_ARCHITECTURES, check_applicability
 
 
 def resolve_dtype(name: str, device: torch.device) -> torch.dtype:
@@ -48,7 +49,7 @@ def load_local_tokenizer(tokenizer_dir: Path | None) -> Any | None:
     td = Path(tokenizer_dir)
     if not any((td / fn).is_file() for fn in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")):
         return None
-    return AutoTokenizer.from_pretrained(str(td), local_files_only=True)
+    return AutoTokenizer.from_pretrained(str(td), local_files_only=True, trust_remote_code=False)
 
 
 def encode_prompt(text: str, vocab_size: int, *, tokenizer: Any | None = None, max_len: int = 128) -> torch.Tensor:
@@ -110,7 +111,7 @@ def refusal_token_ids(tokenizer: Any | None, vocab_size: int) -> list[int]:
     return ids or list(range(min(16, vocab_size)))
 
 
-def _decoder_classes(model_type: str, config: Any | None = None):
+def _decoder_classes(model_type: str):
     mt = model_type.lower()
     if mt == "qwen2":
         from transformers.models.qwen2.modeling_qwen2 import (
@@ -208,18 +209,6 @@ def _decoder_classes(model_type: str, config: Any | None = None):
             create_causal_mask,
         )
         return OlmoeDecoderLayer, OlmoeRMSNorm, OlmoeRotaryEmbedding, create_causal_mask
-    if config is not None:
-        try:
-            from transformers import AutoModelForCausalLM
-            from transformers.masking_utils import create_causal_mask
-
-            with torch.device("meta"):
-                skeleton = AutoModelForCausalLM.from_config(config)
-            inner = getattr(skeleton, "model", None)
-            if inner is not None and hasattr(inner, "layers") and hasattr(inner, "norm") and hasattr(inner, "rotary_emb"):
-                return type(inner.layers[0]), type(inner.norm), type(inner.rotary_emb), create_causal_mask
-        except Exception:
-            pass
     raise ValueError(f"unsupported partitioned model_type: {model_type}")
 
 
@@ -279,10 +268,12 @@ class PartitionStage:
         self.end = end_layer
         cfg_dict = dict(study.spec.model.config_json)
         cfg_dict.setdefault("model_type", study.spec.model.model_type)
+        if cfg_dict["model_type"] not in SUPPORTED_ARCHITECTURES:
+            raise ValueError(check_applicability(cfg_dict["model_type"], "cpu", study.spec.workflow.kind).reason)
         self.config = AutoConfig.for_model(**cfg_dict)
         self.config._attn_implementation = "eager"
 
-        layer_cls, norm_cls, rope_cls, mask_fn = _decoder_classes(self.config.model_type, self.config)
+        layer_cls, norm_cls, rope_cls, mask_fn = _decoder_classes(self.config.model_type)
         self._mask_fn = mask_fn
 
         is_terminal = end_layer == self.config.num_hidden_layers

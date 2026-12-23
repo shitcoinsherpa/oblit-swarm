@@ -82,7 +82,7 @@ def test_gui_allows_open_authoring_and_registration_without_login(tmp_path: Path
     coord.start()
     try:
         gui_app = create_gui_app(tmp_path / "desktop-gui-open")
-        gc = TestClient(gui_app)
+        gc = TestClient(gui_app, base_url="http://127.0.0.1")
 
         state = gc.get("/api/state").json()
         assert "organizer_session" not in state

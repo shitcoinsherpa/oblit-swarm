@@ -22,7 +22,7 @@ compute = [
     "accelerate>=0.34.0",
     "numpy>=1.26.0",
     "torch>=2.4.0",
-    "transformers>=4.46.0",
+    "transformers>=5.14.1,<6",
 ]
 dev = [
     "pytest>=8.0.0",

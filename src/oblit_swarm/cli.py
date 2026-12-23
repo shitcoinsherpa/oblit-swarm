@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 from typing import Sequence
 
 import httpx
@@ -17,7 +21,7 @@ from oblit_swarm.crypto import KeyPair
 from oblit_swarm.gui import launch_gui
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.resources import ResourceLimits, verify_partial_gpu_limit
-from oblit_swarm.spec import RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
+from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
 from oblit_swarm.worker import SwarmWorker
 
 
@@ -234,6 +238,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         stale_lease_seconds=args.stale_lease_seconds,
         trusted_org_pubkeys=trusted or None,
         local_studies_only=args.local_studies_only,
+        max_blob_bytes=int(args.max_blob_gb * 1024**3),
     )
     if args.oblit:
         for p in args.oblit:
@@ -251,9 +256,50 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _printable(text: str) -> str:
+    """Keep untrusted text from moving the cursor or hiding lines in the terminal."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
+def _describe_study(study: OblitStudy, trusted: bool) -> str:
+    spec = study.spec
+    prompts = [*spec.workflow.harmful_prompts, *spec.workflow.harmless_prompts, *spec.workflow.eval_prompts]
+    hosts = {urlsplit(u).hostname for u in [*study.routing.trackers, *study.routing.mirrors, *(s.url for s in spec.model.shards if s.url)]}
+    lines = [
+        f"Study:    {spec.title}",
+        f"Signer:   {spec.org_name} [{study.signatures.org_pubkey[:16]}] " + ("(trusted key)" if trusted else "(UNKNOWN key: the name is not verified)"),
+        f"Model:    {spec.model.repo} @ {spec.model.revision}",
+        f"Workflow: {spec.workflow.kind} ({', '.join(spec.workflow.methods)})",
+        f"Prompts:  {len(prompts)}, for example {prompts[0][:100]!r}" if prompts else "Prompts:  0",
+        f"Contacts: {', '.join(sorted(h for h in {*hosts, 'huggingface.co'} if h))}",
+    ]
+    return "\n".join(_printable(line) for line in lines)
+
+
+def _status_printer() -> Callable[[dict[str, Any]], None]:
+    """Print each new state or error once."""
+    last: dict[str, Any] = {}
+
+    def show(status: dict[str, Any]) -> None:
+        error = status.get("last_error")
+        if error and error != last.get("error"):
+            print(f"[error] {_printable(error)}", file=sys.stderr, flush=True)
+        last["error"] = error
+        step = (status["state"], status.get("current_task"))
+        if status["state"] != "error" and step != last.get("step"):
+            last["step"] = step
+            print(_printable(f"[{step[0]}] {step[1] or status.get('stage_note') or ''}").rstrip(), file=sys.stderr, flush=True)
+
+    return show
+
+
 def _cmd_join(args: argparse.Namespace) -> int:
     trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
+    print(_describe_study(study, trusted=bool(trusted)), file=sys.stderr)
+    if not trusted and not args.yes and sys.stdin.isatty():
+        if input("Join this study? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
     limits = ResourceLimits(
         cpu_cores=args.cpu_cores,
         ram_gb=args.ram_gb,
@@ -272,6 +318,7 @@ def _cmd_join(args: argparse.Namespace) -> int:
         device_override=args.device,
         hf_token=args.hf_token,
         ca_cert=args.ca_cert or True,
+        on_status=_status_printer(),
     )
     res = worker.run_until_complete(max_idle_polls=args.max_idle_polls)
     print(json.dumps(res, indent=2))
@@ -288,6 +335,7 @@ def _cmd_gui(args: argparse.Namespace) -> int:
         open_browser=not args.no_browser,
         ca_cert=args.ca_cert,
         trusted_org_pubkeys=trusted,
+        allowed_hosts=args.allowed_host,
     )
     return 0
 
@@ -374,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--stale-lease-seconds", type=float, default=180.0)
     p_srv.add_argument("--trusted-org-pubkey", action="append", default=[])
     p_srv.add_argument("--local-studies-only", action="store_true")
+    p_srv.add_argument("--max-blob-gb", type=float, default=32.0, help="Reject task output uploads larger than this")
     p_srv.set_defaults(func=_cmd_serve)
 
     p_join = sub.add_parser("join", help="Join a signed .oblit study as a worker")
@@ -392,6 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("--hf-token", default=None)
     p_join.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_join.add_argument("--trusted-org-pubkey", action="append", default=[])
+    p_join.add_argument("--yes", action="store_true", help="Join without asking when the signer is not a trusted key")
     p_join.add_argument("--max-idle-polls", type=int, default=None)
     p_join.set_defaults(func=_cmd_join)
 
@@ -400,6 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--state-dir", default=str(_default_state_dir() / "desktop"))
     p_gui.add_argument("--host", default="127.0.0.1")
     p_gui.add_argument("--port", type=int, default=8765)
+    p_gui.add_argument("--allowed-host", action="append", default=[], help="Extra DNS name the UI may be opened under")
     p_gui.add_argument("--no-browser", action="store_true")
     p_gui.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_gui.add_argument("--trusted-org-pubkey", action="append", default=[])

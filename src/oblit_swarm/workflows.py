@@ -133,22 +133,21 @@ WORKFLOW_DEFINITIONS: dict[str, dict[str, Any]] = {
     },
 }
 
+# Every entry must pass test_partitioned_output_matches_the_full_model.
 SUPPORTED_ARCHITECTURES: dict[str, str] = {
     "qwen2": "Dense decoder-only Transformer with full partitioned layer execution and direct safetensors edit/export.",
     "qwen3": "Dense decoder-only Transformer with partitioned layer execution and direct safetensors edit/export.",
     "llama": "Dense decoder-only Transformer with partitioned layer execution and direct safetensors edit/export.",
     "mistral": "Dense decoder-only Transformer with partitioned layer execution and direct safetensors edit/export.",
-    "gemma2": "Dense decoder-only Transformer with partitioned layer execution and direct safetensors edit/export.",
     "phi3": "Dense decoder-only Transformer with partitioned layer execution and direct safetensors edit/export.",
-    "qwen2_moe": "Mixture-of-Experts Transformer with router, shared expert, and routed expert partitioned weight surgery.",
-    "qwen3_moe": "Mixture-of-Experts Transformer with router and routed expert partitioned weight surgery.",
-    "mixtral": "Sparse Mixture-of-Experts Transformer with router and expert partitioned weight surgery.",
-    "deepseek_v2": "DeepSeek MoE Transformer with shared and routed expert partitioned weight surgery.",
-    "deepseek_v3": "DeepSeek MoE Transformer with shared and routed expert partitioned weight surgery.",
-    "olmoe": "OLMoE sparse Mixture-of-Experts Transformer with partitioned router and expert surgery.",
 }
 
 UNSUPPORTED_ARCHITECTURE_REASONS: dict[str, str] = {
+    "gemma2": "Embedding scaling, the sliding-window mask, and final logit softcapping are not implemented, so results would be wrong.",
+    **dict.fromkeys(
+        ("qwen2_moe", "qwen3_moe", "mixtral", "deepseek_v2", "deepseek_v3", "olmoe"),
+        "Mixture-of-experts checkpoints do not load into the partitioned decoder layers yet.",
+    ),
     "mamba": "State-space recurrent blocks are not supported by layer-partitioned Transformer activation slicing.",
     "whisper": "Encoder-decoder audio architectures are outside causal-LM refusal-direction workflows.",
     "clip": "Dual-encoder vision models have no autoregressive refusal decoder stack.",
