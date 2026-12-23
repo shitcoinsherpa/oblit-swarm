@@ -42,7 +42,7 @@ def test_gui_serves_dashboard_and_gates_unverified_partial_gpu(tmp_path: Path) -
     app.state.controller.capabilities["gpu"]["available"] = True
     app.state.controller.capabilities["gpu"]["partial_compute_verified"] = False
 
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     html = client.get("/")
     assert html.status_code == 200 and "OBLITERATUS Swarm" in html.text
 
@@ -69,7 +69,10 @@ def test_gui_serves_dashboard_and_gates_unverified_partial_gpu(tmp_path: Path) -
     # Partial GPU share (<100%) must fail until sustained-load verification succeeds.
     rejected = client.post(
         "/api/worker/join",
-        json={"limits": {"cpu_cores": 2, "ram_gb": 8, "gpu_vram_gb": 4, "gpu_compute_pct": 50, "disk_gb": 10}},
+        json={
+            "limits": {"cpu_cores": 2, "ram_gb": 8, "gpu_vram_gb": 4, "gpu_compute_pct": 50, "disk_gb": 10},
+            "confirmed_signature": study.signatures.routing_sig,
+        },
     )
     assert rejected.status_code == 400
     assert "verify partial GPU" in rejected.json()["detail"]

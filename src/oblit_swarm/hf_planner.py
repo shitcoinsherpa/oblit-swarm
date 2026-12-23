@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from oblit_swarm.crypto import sha256_raw_hex
+from oblit_swarm.crypto import sha256_file
 from oblit_swarm.prompts import resolve_study_prompts
 from oblit_swarm.spec import (
     ModelSpec,
@@ -22,6 +22,8 @@ from oblit_swarm.spec import (
     WorkflowSpec,
 )
 from oblit_swarm.workflows import (
+    SUPPORTED_ARCHITECTURES,
+    check_applicability,
     DEFAULT_HARMFUL_PROMPTS,
     DEFAULT_HARMLESS_PROMPTS,
     STUDY_PRESETS,
@@ -66,6 +68,7 @@ def plan_partitions(
     total_weight_bytes = sum(shard_sizes.values())
     bytes_per_layer = max(1, total_weight_bytes // max(1, num_hidden_layers))
 
+    fit_target = layers_per_partition is None
     if layers_per_partition is None:
         # Leave ~35% headroom for activations, KV/residuals, and CUDA allocator overhead.
         usable_weight_bytes = int(target_vram_mb * 1024 * 1024 * 0.65)
@@ -129,6 +132,17 @@ def plan_partitions(
             )
         )
         idx += 1
+    # The first and last partitions also hold the embedding and head, so check the final estimates
+    # against a worker with target_vram_mb of VRAM and as much RAM, but at least the default 8 GB.
+    fits = all(p.estimated_vram_mb <= target_vram_mb and p.estimated_ram_mb <= max(target_vram_mb, 8192) for p in partitions)
+    if fit_target and not fits and lpp > 1:
+        return plan_partitions(
+            num_hidden_layers=num_hidden_layers,
+            shards=shards,
+            weight_map=weight_map,
+            target_vram_mb=target_vram_mb,
+            min_partitions=math.ceil(num_hidden_layers / (lpp - 1)),
+        )
     return partitions
 
 
@@ -242,8 +256,7 @@ def resolve_local_model(
     shards = []
     for fn in shard_filenames:
         p = model_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(ShardSpec(filename=fn, size_bytes=p.stat().st_size, sha256=sha256_file(p).removeprefix("sha256:")))
 
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
@@ -289,8 +302,7 @@ def resolve_gguf_model(
     shards = []
     for fn in gguf_files:
         p = gguf_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(ShardSpec(filename=fn, size_bytes=p.stat().st_size, sha256=sha256_file(p).removeprefix("sha256:")))
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
         num_hidden_layers=num_layers,
@@ -345,6 +357,10 @@ def build_study_spec(
     eval_generate_count: int = 16,
 ) -> StudySpec:
     """Assemble a complete StudySpec with full upstream OBLITERATUS dataset splits and applicability."""
+    if workflow_kind not in WORKFLOW_DEFINITIONS:
+        raise ValueError(f"unknown workflow {workflow_kind!r}; valid: {sorted(WORKFLOW_DEFINITIONS)}")
+    if model.model_type not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(check_applicability(model.model_type, "cpu", workflow_kind).reason)
     wf_def = WORKFLOW_DEFINITIONS[workflow_kind]
     chosen_methods = list(methods) if methods else list(wf_def["default_methods"])
     hp, hl, ev = resolve_study_prompts(

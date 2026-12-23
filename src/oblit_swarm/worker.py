@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import json
-import platform
-import socket
 import threading
 import time
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from oblit_swarm.crypto import KeyPair
+from oblit_swarm.crypto import KeyPair, sha256_bytes
+from oblit_swarm.dag import _eval_prompts_list, build_task_dag
 from oblit_swarm.resources import ComputePacer, ResourceLimits, apply_runtime_limits, detect_host_capabilities
 from oblit_swarm.science import (
     run_ablation_partition,
@@ -27,10 +28,50 @@ from oblit_swarm.science import (
     run_reload_verify,
     run_tournament_select,
 )
-from oblit_swarm.shard_cache import ShardCache
-from oblit_swarm.spec import OblitStudy, load_oblit
+from oblit_swarm.shard_cache import ShardCache, tls_context
+from oblit_swarm.spec import OblitStudy, load_oblit, require_path_component
 from oblit_swarm.stage import load_local_tokenizer
-from oblit_swarm.store import RECEIPT_SIG_DOMAIN
+from oblit_swarm.store import RECEIPT_SIG_DOMAIN, WORKER_REQUEST_SIG_DOMAIN
+
+
+def load_host_id(state_dir: Path) -> str:
+    """Return this machine's random host id. It is public, so it must not reveal the host name.
+
+    It is kept in the home folder so that all workers of a user share it, wherever their state is.
+    Without a writable home folder, as in some containers, it is kept in state_dir.
+    """
+
+    def load(folder: Path) -> str:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "host-id"
+        try:
+            with path.open("x", encoding="utf-8") as f:
+                f.write(uuid.uuid4().hex)
+        except FileExistsError:
+            pass
+        return path.read_text(encoding="utf-8").strip() or uuid.uuid4().hex
+
+    try:
+        return load(Path.home() / ".oblit-swarm")
+    except (OSError, RuntimeError):  # RuntimeError: there is no home folder
+        return load(state_dir)
+
+
+class _CappedStream(httpx.SyncByteStream):
+    def __init__(self, stream: httpx.SyncByteStream, max_bytes: int) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+
+    def __iter__(self) -> Iterator[bytes]:
+        total = 0
+        for chunk in self._stream:
+            total += len(chunk)
+            if total > self._max_bytes:
+                raise ValueError(f"coordinator reply is larger than the ram_gb limit ({self._max_bytes} bytes)")
+            yield chunk
+
+    def close(self) -> None:
+        self._stream.close()
 
 
 class SwarmWorker:
@@ -51,14 +92,15 @@ class SwarmWorker:
         ca_cert: str | bool = True,
         heartbeat_interval_s: float = 15.0,
         poll_interval_s: float = 2.0,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.study = study
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.keypair = KeyPair.load_or_create(self.state_dir / "device.key")
         self.worker_id = self.keypair.public_hex[:16]
-        self.host_id = host_id or f"{socket.gethostname()}-{platform.system().lower()}"
-        self.display_name = display_name or socket.gethostname()
+        self.host_id = host_id or load_host_id(self.state_dir)
+        self.display_name = display_name or f"worker-{self.worker_id[:8]}"
         self.limits = limits or ResourceLimits()
         self.local_source_dir = Path(local_source_dir) if local_source_dir else None
         self.export_root = Path(export_root) if export_root else (self.state_dir / "exports")
@@ -67,6 +109,8 @@ class SwarmWorker:
         self.ca_cert = ca_cert
         self.heartbeat_interval_s = heartbeat_interval_s
         self.poll_interval_s = poll_interval_s
+        self.on_status = on_status
+        self._static_tasks: dict[str, dict[str, Any]] | None = None
 
         self.cache = ShardCache(self.state_dir / "shards", max_bytes=int(self.limits.disk_gb * (1024**3)))
         self.capabilities = detect_host_capabilities(self.state_dir)
@@ -99,7 +143,8 @@ class SwarmWorker:
         if self.state_file.exists():
             try:
                 saved = json.loads(self.state_file.read_text(encoding="utf-8"))
-                base.update(saved)
+                if saved.get("study_id") == self.study.study_id:
+                    base.update(saved)
                 base["limits"] = self.limits.to_dict()
             except Exception:
                 pass
@@ -114,6 +159,9 @@ class SwarmWorker:
         with self._status_lock:
             self._status.update(kwargs)
             self._save_state()
+            snapshot = dict(self._status)
+        if self.on_status is not None:
+            self.on_status(snapshot)
 
     def get_status(self) -> dict[str, Any]:
         with self._status_lock:
@@ -171,6 +219,12 @@ class SwarmWorker:
                 ca_cert=self.ca_cert,
             )
             self._tokenizer = load_local_tokenizer(self._tokenizer_dir)
+            # Without a tokenizer, prompts become word hashes. That only makes sense for local test models.
+            if self._tokenizer is None and self.study.spec.model.revision != "local":
+                raise RuntimeError(
+                    f"no tokenizer files found for {self.study.spec.model.repo}; results would be meaningless. "
+                    "Put the tokenizer files next to the model, or use revision 'local' for a test model."
+                )
             self._tokenizer_loaded = True
         return self._tokenizer_dir, self._tokenizer
 
@@ -181,18 +235,30 @@ class SwarmWorker:
             return "cuda:0"
         return "cpu"
 
+    def sign_request(self, action: str, body: dict[str, Any], *, issued_at: int | None = None) -> dict[str, Any]:
+        """Add a timestamp, nonce, and device-key signature so nobody else can act as this worker."""
+        signed = {**body, "issued_at": int(time.time()) if issued_at is None else issued_at, "nonce": uuid.uuid4().hex}
+        signature = self.keypair.sign_object(WORKER_REQUEST_SIG_DOMAIN, {"action": action, **signed})
+        return {**signed, "signature": signature}
+
+    def _export_dir(self, winner: str) -> Path:
+        return self.export_root / f"{self.study.study_id[7:19]}-{require_path_component(winner, 'winner method')}"
+
     def register(self, client: httpx.Client) -> None:
-        self._update_status(state="joining", last_error=None)
+        self._update_status(state="joining")
         tracker = self._select_tracker(client)
         resp = client.post(
             f"{tracker}/v1/workers/register",
-            json={
-                "pubkey": self.keypair.public_hex,
-                "host_id": self.host_id,
-                "display_name": self.display_name,
-                "capabilities": self.capabilities,
-                "limits": self.limits.to_dict(),
-            },
+            json=self.sign_request(
+                "register",
+                {
+                    "pubkey": self.keypair.public_hex,
+                    "host_id": self.host_id,
+                    "display_name": self.display_name,
+                    "capabilities": self.capabilities,
+                    "limits": self.limits.to_dict(),
+                },
+            ),
         )
         resp.raise_for_status()
 
@@ -201,12 +267,15 @@ class SwarmWorker:
         apply_runtime_limits(self.limits)
         poll = client.post(
             f"{self._tracker_url()}/v1/workers/poll",
-            json={
-                "study_id": self.study.study_id,
-                "worker_id": self.worker_id,
-                "limits": self.limits.to_dict(),
-                "cached_shards": self.cache.list_cached_filenames(self.study),
-            },
+            json=self.sign_request(
+                "poll",
+                {
+                    "study_id": self.study.study_id,
+                    "worker_id": self.worker_id,
+                    "limits": self.limits.to_dict(),
+                    "cached_shards": self.cache.list_cached_filenames(self.study),
+                },
+            ),
         )
         poll.raise_for_status()
         assignment = poll.json().get("assignment")
@@ -217,13 +286,19 @@ class SwarmWorker:
         lease_id = assignment["lease_id"]
         task_id = assignment["task_id"]
         stage = assignment["stage"]
-        self._update_status(state="computing", current_task=task_id, current_stage=stage, progress_pct=1.0, stage_note="starting", last_error=None)
+        self._update_status(state="computing", current_task=task_id, current_stage=stage, progress_pct=1.0, stage_note="starting")
+
+        try:
+            self._check_assignment(assignment)
+        except ValueError as exc:
+            client.post(f"{self._tracker_url()}/v1/leases/{lease_id}/release", json={"reason": str(exc)[:200]})
+            raise
 
         hb_stop = threading.Event()
         hb_progress = {"pct": 1.0, "note": "starting"}
 
         def _hb_loop() -> None:
-            with httpx.Client(timeout=15.0, verify=self.ca_cert) as hb_client:
+            with self._coordinator_client(httpx.Timeout(15.0)) as hb_client:
                 while not hb_stop.wait(self.heartbeat_interval_s):
                     try:
                         hb_client.post(
@@ -244,9 +319,14 @@ class SwarmWorker:
             output_bytes, metrics = self._execute_assignment(client, assignment, _progress)
             _progress(96.0, "uploading output")
             self._update_status(state="uploading")
-            up = client.put(f"{self._tracker_url()}/v1/blobs", content=output_bytes)
+            output_digest = sha256_bytes(output_bytes)
+            ticket = self.sign_request("upload", {"lease_id": lease_id, "digest": output_digest, "size_bytes": len(output_bytes)})
+            up = client.put(
+                f"{self._tracker_url()}/v1/blobs", content=output_bytes, headers={"X-Oblit-Upload": json.dumps(ticket)}
+            )
             up.raise_for_status()
-            output_digest = up.json()["digest"]
+            if up.json()["digest"] != output_digest:
+                raise ValueError("coordinator returned a different digest for the uploaded output")
 
             signed_payload = {
                 "study_id": self.study.study_id,
@@ -271,11 +351,7 @@ class SwarmWorker:
                 self._status["accepted_receipts"].append(
                     {"task_id": task_id, "receipt_id": receipt["receipt_id"], "output_digest": output_digest, "settled": receipt["settled"]}
                 )
-                self._status["state"] = "idle"
-                self._status["current_task"] = None
-                self._status["progress_pct"] = 100.0
-                self._status["stage_note"] = f"completed {task_id}"
-                self._save_state()
+            self._update_status(state="idle", current_task=None, progress_pct=100.0, last_error=None, stage_note=f"completed {task_id}")
             return receipt
         except Exception as exc:
             try:
@@ -291,9 +367,73 @@ class SwarmWorker:
             hb_stop.set()
             hb_thread.join(timeout=2.0)
 
+    def _coordinator_client(self, timeout: httpx.Timeout) -> httpx.Client:
+        """HTTP client whose replies cannot exceed the participant's memory limit."""
+
+        def cap_reply(response: httpx.Response) -> None:
+            if response.headers.get("content-encoding", "identity") != "identity":
+                raise ValueError("coordinator sent a compressed reply, which could expand past the memory limit")
+            response.stream = _CappedStream(response.stream, int(self.limits.ram_gb * 1024**3))
+
+        return httpx.Client(
+            timeout=timeout,
+            verify=tls_context(self.ca_cert),
+            headers={"Accept-Encoding": "identity"},
+            event_hooks={"response": [cap_reply]},
+        )
+
+    def _check_assignment(self, assignment: dict[str, Any]) -> None:
+        """Refuse work that does not follow from the signed study; the coordinator may not be the signer."""
+        spec = self.study.spec
+        if self._static_tasks is None:
+            self._static_tasks = {
+                t.task_id: json.loads(
+                    json.dumps(
+                        {
+                            "stage": t.stage,
+                            "method": t.method,
+                            "batch_index": t.batch_index,
+                            "partition_index": t.partition_index,
+                            "shards": t.shards,
+                            "payload": t.payload,
+                        }
+                    )
+                )
+                for t in build_task_dag(self.study)
+            }
+        task_id = assignment["task_id"]
+        expected = self._static_tasks.get(task_id)
+        bayesian = spec.workflow.kind == "bayesian"
+        if expected is not None:
+            fields = set(expected)
+            if bayesian and expected["stage"] in ("bayesian_select", "export", "reload_verify"):
+                fields.discard("payload")  # grows with every wave; these stages take no prompts except below
+                known = {p["text"] for p in _eval_prompts_list(self.study)}
+                if any(p["text"] not in known for p in assignment["payload"].get("prompts", [])):
+                    raise ValueError(f"assignment {task_id} has prompts that are not in the signed study")
+            for key in sorted(fields):
+                if assignment.get(key) != expected[key]:
+                    raise ValueError(f"assignment {task_id} does not match the signed study: {key}")
+            return
+        # Later Bayesian waves are created while the study runs, so only their shape can be checked.
+        payload = assignment["payload"]
+        part = next((p for p in spec.model.partitions if p.index == assignment.get("partition_index")), None)
+        known = {p["text"] for p in _eval_prompts_list(self.study)}
+        if (
+            not bayesian
+            or part is None
+            or assignment["stage"] not in ("edit", "evaluate")
+            or list(assignment["shards"]) != list(part.shards)
+            or (payload.get("first_layer"), payload.get("end_layer")) != (part.first_layer, part.end_layer)
+            or any(p["text"] not in known for p in payload.get("prompts", []))
+        ):
+            raise ValueError(f"assignment {task_id} is not part of the signed study")
+
     def _download_blob(self, client: httpx.Client, digest: str) -> bytes:
         resp = client.get(f"{self._tracker_url()}/v1/blobs/{digest}")
         resp.raise_for_status()
+        if sha256_bytes(resp.content) != digest:
+            raise ValueError(f"downloaded blob does not match its digest: {digest}")
         return resp.content
 
     def _fetch_shards(self, filenames: list[str], progress_cb) -> list[Path]:
@@ -425,7 +565,7 @@ class SwarmWorker:
             shard_list = self._fetch_shards(assignment["shards"], progress_cb)
             shard_map = {fn: p for fn, p in zip(assignment["shards"], shard_list)}
             tok_dir, _ = self._ensure_tokenizer()
-            export_dir = self.export_root / f"{self.study.study_id[7:19]}-{winner}"
+            export_dir = self._export_dir(winner)
             return run_export(self.study, shard_map, edit_blobs, export_dir, winner, tokenizer_dir=tok_dir)
 
         if stage == "reload_verify":
@@ -436,6 +576,9 @@ class SwarmWorker:
             pred_blob = self._download_blob(client, deps[pred_id]["blob_digest"]) if pred_id else None
             ref_blob = None
             winner = exp_manifest["winner_method"]
+            # The manifest comes from whichever worker exported. Never open the path it names: use our own
+            # export directory, or the verified reconstruction fallback when the export is not on this host.
+            exp_manifest["export_dir"] = str(self._export_dir(winner))
             eval_list = payload.get("eval_tasks", {}).get(winner, [])
             if eval_list:
                 t_resp = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/tasks/{eval_list[0]}")
@@ -482,7 +625,8 @@ class SwarmWorker:
     def run_until_complete(self, *, max_idle_polls: int | None = None) -> dict[str, Any]:
         """Run continuously until study completes, stop() is called, or max_idle_polls reached."""
         idle_polls = 0
-        with httpx.Client(timeout=httpx.Timeout(30.0, read=120.0), verify=self.ca_cert) as client:
+        with self._coordinator_client(httpx.Timeout(30.0, read=120.0)) as client:
+            failures = 0
             self.register(client)
             while not self._stop_event.is_set():
                 if self._pause_event.is_set():
@@ -490,20 +634,29 @@ class SwarmWorker:
                     continue
                 try:
                     res = self.run_once(client)
-                except Exception:
+                    if res is not None:
+                        failures = 0
+                        idle_polls = 0
+                        continue
+                    status_resp = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/status")
+                    status_resp.raise_for_status()
+                    st = status_resp.json()
+                    failures = 0
+                except Exception as exc:
+                    failures += 1
+                    self._update_status(state="error", last_error=str(exc))
                     self._active_tracker = None
                     try:
                         self.register(client)
                     except Exception:
                         pass
-                    time.sleep(self.poll_interval_s)
+                    self._stop_event.wait(min(60.0, self.poll_interval_s * 2 ** min(failures - 1, 5)))
                     continue
-                if res is not None:
-                    idle_polls = 0
-                    continue
-                st = client.get(f"{self._tracker_url()}/v1/studies/{self.study.study_id}/status").json()
                 if st.get("status") == "completed":
                     self._update_status(state="idle", stage_note="study completed")
+                    return st
+                if st.get("status") == "failed":
+                    self._update_status(state="idle", stage_note="study failed: witnesses did not agree on a task")
                     return st
                 idle_polls += 1
                 if max_idle_polls is not None and idle_polls >= max_idle_polls:

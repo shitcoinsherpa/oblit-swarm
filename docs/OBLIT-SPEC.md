@@ -96,7 +96,14 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
 
 - **Study registration:** `POST /v1/studies` requires valid Ed25519 `spec_sig` and `routing_sig` signatures (`400` on invalid/tampered manifests). Coordinators accept any validly signed study by default; pass `--trusted-org-pubkey` (or `OBLIT_TRUSTED_ORG_PUBKEYS`) to restrict registration to pinned signer keys (`403` otherwise), or `--local-studies-only` to disable remote registration.
 - **Researcher participation:** Workers auto-generate a local Ed25519 `device.key`, verify `.oblit` signatures locally (with optional `--trusted-org-pubkey` pinning), and sign every task receipt (`oblit.receipt.v1`).
-- **Desktop UI:** Exposes both Researcher and Organizer Studio tabs directly with no account login required.
+- **Manifests are untrusted:** a valid signature only identifies the signer. `shards[].filename` must be a plain `.safetensors` or `.gguf` name, `revision` and `methods[]` single path components, and `repo` `org/model` or `model`; names that Windows reserves, such as `CON`, are refused too. Anything else fails to load. The participant's Hugging Face token is sent only to `https://huggingface.co`, never to `mirrors` or `shards[].url`.
+- **Worker requests:** `POST /v1/workers/register` and `/v1/workers/poll` carry `issued_at` (Unix seconds, accepted within 10 minutes of coordinator time), a fresh random `nonce` (16 to 64 characters), and `signature`, an `oblit.worker-request.v1` signature by the device key over `{"action": "register" | "poll", ...body}`: exactly the fields sent, without `signature` (`401` otherwise). Each signed request is accepted once; the record is kept in memory, so use HTTPS to stop requests from being captured at all. Lease ids authorize heartbeat and release and are returned only to the worker that holds the lease.
+- **Uploads:** `PUT /v1/blobs` needs an `X-Oblit-Upload` header: JSON with `lease_id`, `digest`, `size_bytes`, `issued_at`, `nonce`, and `signature`, signed like a worker request with action `upload` by the key that holds the lease. The body must match the signed digest and size, and a lease can upload only one output. Keys are free to create, so this ties uploads to assigned work but does not stop someone who registers many workers.
+- **Assignments:** workers compare each task with the one they derive from the signed study and refuse a mismatch. Bayesian trials from later waves are checked for stage, layers, shards, and prompts, but not for kernel parameters.
+- **Downloads:** redirects are followed only from Hugging Face. `--ca-cert` adds a private CA for the coordinator, mirrors, and Hugging Face; public CAs stay trusted.
+- **Public participant data:** study status shows `host_id`, `display_name`, and limits. By default `host_id` is a random value per user account, kept in `~/.oblit-swarm/host-id` (or in the state directory if the home folder is not writable), and `display_name` comes from the device key.
+- **Witnesses:** each worker (and each host, with `require_distinct_host`) contributes at most one receipt per task. `host_id` is self-reported and keys are free to create, so a quorum does not stop one party that runs many identities; use trusted participants when results matter.
+- **Desktop UI:** Before joining a study whose signer is neither a `--trusted-org-pubkey` nor the app's own key, it shows the signer, model, prompts, and hosts and asks. Exposes both Researcher and Organizer Studio tabs directly with no account login required. It accepts requests only for a loopback host, an IP address, the machine name, the `--host` it is bound to, or an `--allowed-host`, and only from its own origin. With `--host 0.0.0.0` anyone who can reach the port controls it.
 
 ## 4. Workflows and Task DAGs
 
@@ -108,20 +115,22 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
 | `bayesian` | `probe -> distill -> edit -> evaluate -> bayesian_select -> export -> reload_verify` | Spawns wave `w+1` trials in SQLite after wave `w` settles, up to `n_trials` |
 | `study_preset` | `evaluate(stock) -> ablation_sweep -> ablation_summarize` | Static; round-robin balances `max_ablation_components` across selected strategies |
 | `concept` | `concept_probe -> concept_extract -> edit -> evaluate -> export -> reload_verify` | Static |
-| `full_study` | `probe -> distill -> edit -> evaluate -> tournament_select -> export -> reload_verify` | Static |
+| `comprehensive` | `probe -> distill -> edit -> evaluate -> tournament_select -> export -> reload_verify` | Static |
 
 ## 5. State Machines
 
 ### 5.1 Coordinator Task States (`tasks` table, SQLite WAL)
 
-States: `blocked`, `pending`, `leased`, `verified`, `disputed`.
+States: `blocked`, `pending`, `leased`, `verified`, `disputed`, `failed`.
 
 - `blocked -> pending`: all `depends_on` tasks are `verified`.
 - `pending -> leased`: eligible worker meets `required_vram_mb`, `required_ram_mb`, `required_disk_mb` and satisfies distinct-host witness constraint; prioritizes warm shard cache hits and tasks awaiting a second witness. Polling auto-releases any orphaned prior active lease from the same `worker_id`.
 - `leased -> leased`: 15s progress heartbeats refresh `last_heartbeat_at`.
 - `leased -> pending`: heartbeat older than `stale_lease_seconds` (default 180s) or explicit release.
 - `leased -> verified`: `witness_count` agreeing receipts exist (tensor-by-tensor `safetensors.safe_open` float64 cosine/L2 check, structural check for `*_json` metadata tensors). Triggers Bayesian wave spawning (if applicable) and dependent promotion.
-- `leased -> disputed`: witness outputs disagree outside tolerance; opens tie-breaker witness slot.
+- `leased -> disputed`: witness outputs disagree outside tolerance; opens one tie-breaker witness slot at a time until `witness_count` receipts agree.
+- `disputed -> failed`: still no agreement after 3 tie-breakers. The study becomes `failed`, no more tasks are handed out, and workers stop. A late receipt that brings agreement still settles the task.
+- `failed -> pending`: the operator runs `oblit retry-failed <study_id> --data-dir <dir>`. The old receipts stay in the database but no longer count.
 
 ### 5.2 Cross-Architecture Precision
 
@@ -130,10 +139,10 @@ Entry blocks (`0, 1`) and terminal block (`N-1`) execute in `float32` while inte
 ### 5.3 Concurrent Participant Resource Limits
 
 1. `cpu_cores`: `torch.set_num_threads`, `OMP_NUM_THREADS`/`MKL_NUM_THREADS`, OS affinity.
-2. `ram_gb`: task admission and RSS check.
+2. `ram_gb`: task admission and the largest coordinator reply. Memory use during a task is not measured.
 3. `gpu_vram_gb`: task admission and `torch.cuda.set_per_process_memory_fraction`.
 4. `gpu_compute_pct`: CUDA MPS `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` or calibrated inter-layer duty-cycle pacing (sustained-load verified before permitting `<100%`).
-5. `disk_gb`: LRU shard cache eviction prior to download.
+5. `disk_gb`: hard limit for the shard cache, with LRU eviction of shards and unused tokenizers before a download. Exported models are not counted.
 
 ## 6. Analytics and Reporting
 

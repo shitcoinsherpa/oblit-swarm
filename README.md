@@ -14,11 +14,11 @@ Studies ship as Ed25519-signed `.oblit` manifests. Anyone can author, sign, and 
 
 Pinned to upstream OBLITERATUS (`acfd373`):
 
-- **Workflows:** `probe`, `abliterate`, `tournament`, `bayesian` (dynamic multi-wave 9-parameter tent-kernel Pareto search), `study_preset` (10 presets across `layer_removal`, `ffn_ablation`, `head_pruning`, `embedding_ablation`), `concept` (Concept Lab: control-PC denoising, CV-AUC layer selection, `norm_ratio`, Gram-Schmidt protected-concept geometry), `full_study`, `custom`.
+- **Workflows:** `probe`, `abliterate`, `tournament`, `bayesian` (dynamic multi-wave 9-parameter tent-kernel Pareto search), `study_preset` (10 presets across `layer_removal`, `ffn_ablation`, `head_pruning`, `embedding_ablation`), `concept` (Concept Lab: control-PC denoising, CV-AUC layer selection, `norm_ratio`, Gram-Schmidt protected-concept geometry), `comprehensive`.
 - **Methods (12):** `basic`, `advanced`, `aggressive`, `spectral_cascade`, `informed`, `surgical`, `inverted`, `failspy`, `gabliteration`, `heretic`, `rdo`, `optimized`.
 - **Prompt datasets:** bundled 842-pair OBLITERATUS corpus (`builtin`) plus Hugging Face loaders (`advbench`, `harmbench`, `anthropic_redteam`, `wildjailbreak`) and custom prompt files, with configurable `n_prompts` (up to full corpus) and strictly held-out `eval_split`.
 - **Evaluation and reporting:** partitioned next-token refusal mass, harmless KL, perplexity, Marchenko-Pastur BBP spectral certification, streaming multi-token generation grading (Arditi + extended refusal + degeneracy v3), self-contained HF safetensors export, reload verification, and `results.json` (`schema_version=1`), `results.csv`, and standalone `report.html`.
-- **Architectures:** `qwen2`, `qwen3`, `llama`, `mistral`, `gemma2`, `phi3`, `qwen2_moe`, `qwen3_moe`, `mixtral`, `deepseek_v2`, `deepseek_v3`, `olmoe`, plus meta-device `AutoModelForCausalLM` fallback.
+- **Architectures:** `qwen2`, `qwen3`, `llama`, `mistral`, `phi3`. Other architectures are refused when a study is created.
 
 ## Install
 

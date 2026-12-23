@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 from typing import Sequence
 
 import httpx
@@ -17,7 +20,8 @@ from oblit_swarm.crypto import KeyPair
 from oblit_swarm.gui import launch_gui
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.resources import ResourceLimits, verify_partial_gpu_limit
-from oblit_swarm.spec import RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
+from oblit_swarm.spec import RoutingBlock, describe_study, load_oblit, printable, rotate_routing, save_oblit, sign_study
+from oblit_swarm.store import CoordinatorStore
 from oblit_swarm.worker import SwarmWorker
 
 
@@ -234,6 +238,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         stale_lease_seconds=args.stale_lease_seconds,
         trusted_org_pubkeys=trusted or None,
         local_studies_only=args.local_studies_only,
+        max_blob_bytes=int(args.max_blob_gb * 1024**3),
     )
     if args.oblit:
         for p in args.oblit:
@@ -251,9 +256,30 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _status_printer() -> Callable[[dict[str, Any]], None]:
+    """Print each new state or error once."""
+    last: dict[str, Any] = {}
+
+    def show(status: dict[str, Any]) -> None:
+        error = status.get("last_error")
+        if error and error != last.get("error"):
+            print(f"[error] {printable(error)}", file=sys.stderr, flush=True)
+        last["error"] = error
+        step = (status["state"], status.get("current_task"))
+        if status["state"] != "error" and step != last.get("step"):
+            last["step"] = step
+            print(printable(f"[{step[0]}] {step[1] or status.get('stage_note') or ''}").rstrip(), file=sys.stderr, flush=True)
+
+    return show
+
+
 def _cmd_join(args: argparse.Namespace) -> int:
     trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
+    print(describe_study(study, trusted=bool(trusted)), file=sys.stderr)
+    if not trusted and not args.yes and sys.stdin.isatty():
+        if input("Join this study? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
     limits = ResourceLimits(
         cpu_cores=args.cpu_cores,
         ram_gb=args.ram_gb,
@@ -272,10 +298,11 @@ def _cmd_join(args: argparse.Namespace) -> int:
         device_override=args.device,
         hf_token=args.hf_token,
         ca_cert=args.ca_cert or True,
+        on_status=_status_printer(),
     )
     res = worker.run_until_complete(max_idle_polls=args.max_idle_polls)
     print(json.dumps(res, indent=2))
-    return 0
+    return 1 if res.get("status") == "failed" else 0
 
 
 def _cmd_gui(args: argparse.Namespace) -> int:
@@ -288,12 +315,22 @@ def _cmd_gui(args: argparse.Namespace) -> int:
         open_browser=not args.no_browser,
         ca_cert=args.ca_cert,
         trusted_org_pubkeys=trusted,
+        allowed_hosts=args.allowed_host,
     )
     return 0
 
 
 def _cmd_verify_gpu(args: argparse.Namespace) -> int:
     print(json.dumps(verify_partial_gpu_limit(target_pct=args.target_pct, duration_s=args.duration), indent=2))
+    return 0
+
+
+def _cmd_retry_failed(args: argparse.Namespace) -> int:
+    if not (Path(args.data_dir) / "coordinator.sqlite").is_file():
+        print(f"no coordinator data in {args.data_dir}", file=sys.stderr)
+        return 1
+    tasks = CoordinatorStore(Path(args.data_dir)).retry_failed_tasks(args.study_id)
+    print(json.dumps({"study_id": args.study_id, "reopened_tasks": tasks}, indent=2))
     return 0
 
 
@@ -374,7 +411,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--stale-lease-seconds", type=float, default=180.0)
     p_srv.add_argument("--trusted-org-pubkey", action="append", default=[])
     p_srv.add_argument("--local-studies-only", action="store_true")
+    p_srv.add_argument("--max-blob-gb", type=float, default=32.0, help="Reject task output uploads larger than this")
     p_srv.set_defaults(func=_cmd_serve)
+
+    p_retry = sub.add_parser("retry-failed", help="Reopen the failed tasks of a study on this coordinator")
+    p_retry.add_argument("study_id", help="Study ID (sha256:...)")
+    p_retry.add_argument("--data-dir", default=str(_default_state_dir() / "coordinator"))
+    p_retry.set_defaults(func=_cmd_retry_failed)
 
     p_join = sub.add_parser("join", help="Join a signed .oblit study as a worker")
     p_join.add_argument("file")
@@ -392,6 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("--hf-token", default=None)
     p_join.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_join.add_argument("--trusted-org-pubkey", action="append", default=[])
+    p_join.add_argument("--yes", action="store_true", help="Join without asking when the signer is not a trusted key")
     p_join.add_argument("--max-idle-polls", type=int, default=None)
     p_join.set_defaults(func=_cmd_join)
 
@@ -400,6 +444,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gui.add_argument("--state-dir", default=str(_default_state_dir() / "desktop"))
     p_gui.add_argument("--host", default="127.0.0.1")
     p_gui.add_argument("--port", type=int, default=8765)
+    p_gui.add_argument("--allowed-host", action="append", default=[], help="Extra DNS name the UI may be opened under")
     p_gui.add_argument("--no-browser", action="store_true")
     p_gui.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_gui.add_argument("--trusted-org-pubkey", action="append", default=[])

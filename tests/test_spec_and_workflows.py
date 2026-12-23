@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 import pytest
 
 from oblit_swarm.crypto import KeyPair
 from oblit_swarm.hf_planner import build_study_spec, parse_hf_repo, plan_partitions
+from oblit_swarm.prompts import DATASET_SOURCES
+from oblit_swarm.prompts import DATASET_SOURCES
 from oblit_swarm.spec import (
     ModelSpec,
     RoutingBlock,
@@ -20,8 +23,11 @@ from oblit_swarm.spec import (
     verify_study,
 )
 from oblit_swarm.workflows import (
+    ALL_ABLITERATE_METHODS,
     STUDY_PRESETS,
+    SUPPORTED_ARCHITECTURES,
     TOURNEY_METHODS,
+    WORKFLOW_DEFINITIONS,
     check_applicability,
     composite_score,
 )
@@ -90,6 +96,26 @@ def test_oblit_sign_verify_and_routing_rotation_preserves_study_id(tmp_path: Pat
     other_key = KeyPair.generate()
     with pytest.raises(ValueError, match="trusted"):
         verify_study(rotated, trusted_org_pubkeys={other_key.public_hex})
+
+
+def test_documentation_lists_match_the_code() -> None:
+    root = Path(__file__).resolve().parents[1]
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    spec_doc = (root / "docs" / "OBLIT-SPEC.md").read_text(encoding="utf-8")
+
+    def listed(label: str) -> set[str]:
+        line = re.search(rf"^- \*\*{label}[^*]*\*\*(.*)$", readme, re.M)
+        assert line is not None, f"README has no {label} line"
+        return set(re.findall(r"`([a-z0-9_]+)`", re.sub(r"\([^()]*\)", "", line.group(1))))
+
+    assert listed("Workflows") == set(WORKFLOW_DEFINITIONS)
+    assert listed("Methods") == set(ALL_ABLITERATE_METHODS)
+    assert listed("Architectures") == set(SUPPORTED_ARCHITECTURES)
+    table = spec_doc.split("## 4. Workflows")[1].split("## 5.")[0]
+    assert set(re.findall(r"^\| `([a-z_]+)` \|", table, re.M)) == set(WORKFLOW_DEFINITIONS)
+    datasets = re.search(r"^- \*\*Prompt datasets:\*\*(.*)$", readme, re.M)
+    assert datasets is not None
+    assert set(re.findall(r"`([a-z0-9_]+)`", datasets.group(1))) - {"n_prompts", "eval_split"} == set(DATASET_SOURCES)
 
 
 def test_applicability_explains_every_unsupported_combination() -> None:

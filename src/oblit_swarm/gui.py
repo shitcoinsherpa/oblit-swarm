@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 import threading
 import webbrowser
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from oblit_swarm import UPSTREAM_OBLITERATUS_REVISION, __version__
@@ -19,12 +23,34 @@ from oblit_swarm.crypto import KeyPair
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.methods import METHOD_CONFIGS
 from oblit_swarm.prompts import list_dataset_sources
+from oblit_swarm.research_flows import REPORT_HEADERS
 from oblit_swarm.resources import ResourceLimits, detect_host_capabilities, verify_partial_gpu_limit
-from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, save_oblit, sign_study, verify_study
+from oblit_swarm.spec import OblitStudy, RoutingBlock, describe_study, load_oblit, save_oblit, sign_study, verify_study
 from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import STUDY_PRESETS, TOURNEY_METHODS, WORKFLOW_DEFINITIONS
 
 STATIC_DIR = Path(__file__).parent / "static"
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _hostname(netloc: str) -> str | None:
+    try:
+        return urlsplit(f"//{netloc}").hostname
+    except ValueError:
+        return None
+
+
+def _is_trusted_host(name: str | None, allowed: set[str]) -> bool:
+    """Accept allowed names and IP addresses. DNS rebinding needs a DNS name the attacker controls."""
+    if name is None:
+        return False
+    if name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class LoadOblitRequest(BaseModel):
@@ -38,6 +64,7 @@ class JoinRequest(BaseModel):
     display_name: str | None = None
     host_id: str | None = None
     export_dir: str | None = None
+    confirmed_signature: str | None = None
 
 
 class AuthorPreviewRequest(BaseModel):
@@ -128,6 +155,10 @@ class DesktopController:
             self.study_path = None
         return study
 
+    def _signer_is_known(self, study: OblitStudy) -> bool:
+        """Loading enforces pinned keys, so with pins every open study is trusted."""
+        return self.trusted_org_pubkeys is not None or study.signatures.org_pubkey == self.org_key.public_hex
+
     def join(
         self,
         limits: ResourceLimits,
@@ -136,10 +167,14 @@ class DesktopController:
         display_name: str | None = None,
         host_id: str | None = None,
         export_dir: str | None = None,
+        confirmed_signature: str | None = None,
     ) -> dict[str, Any]:
+        """Join the open study. An unknown signer needs the routing signature of the study the participant confirmed."""
         with self._lock:
             if self.study is None:
                 raise ValueError("open a verified .oblit study before joining")
+            if not self._signer_is_known(self.study) and confirmed_signature != self.study.signatures.routing_sig:
+                raise ValueError("the signer of this study is unknown; review the study and confirm before joining")
             if limits.gpu_compute_pct < 100 and self.capabilities["gpu"]["available"]:
                 if not (self.partial_gpu_receipt and self.partial_gpu_receipt.get("verified")):
                     raise ValueError("verify partial GPU compute limit under sustained load before selecting <100%")
@@ -230,6 +265,9 @@ class DesktopController:
                 "org_name": study.spec.org_name,
                 "org_pubkey_fp": study.signatures.org_pubkey[:16],
                 "issued_by_email": study.spec.issued_by_email,
+                "trusted": self._signer_is_known(study),
+                "description": describe_study(study, trusted=self._signer_is_known(study)),
+                "confirm_signature": study.signatures.routing_sig,
             }
         return {
             "version": __version__,
@@ -258,8 +296,13 @@ def create_gui_app(
     initial_oblit: Path | None = None,
     ca_cert: str | bool | None = None,
     trusted_org_pubkeys: set[str] | None = None,
+    allowed_hosts: Iterable[str] = LOOPBACK_HOSTS,
 ) -> FastAPI:
-    """Create the local desktop Researcher + Organizer web UI server."""
+    """Create the local desktop Researcher + Organizer web UI server.
+
+    The API has no login and can write files and start workers, so requests must use an IP
+    address or a Host in allowed_hosts and, when a browser sends an Origin, come from this UI.
+    """
     ctrl = DesktopController(
         state_dir,
         initial_oblit=initial_oblit,
@@ -268,6 +311,17 @@ def create_gui_app(
     )
     app = FastAPI(title="OBLITERATUS Swarm Desktop", version=__version__)
     app.state.controller = ctrl
+    hosts = {h.lower() for h in allowed_hosts}
+
+    @app.middleware("http")
+    async def reject_foreign_requests(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        host = request.headers.get("host", "")
+        if not _is_trusted_host(_hostname(host), hosts):
+            return JSONResponse({"detail": "unexpected Host header"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin is not None and origin.lower() != f"{request.url.scheme}://{host}".lower():
+            return JSONResponse({"detail": "cross-origin request rejected"}, status_code=403)
+        return await call_next(request)
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
@@ -311,6 +365,7 @@ def create_gui_app(
                 display_name=req.display_name,
                 host_id=req.host_id,
                 export_dir=req.export_dir,
+                confirmed_signature=req.confirmed_signature,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -362,7 +417,7 @@ def create_gui_app(
 
     @app.get("/api/report.html", response_class=HTMLResponse)
     def api_report_html() -> HTMLResponse:
-        return HTMLResponse(content=_fetch_remote_report(".html").text)
+        return HTMLResponse(content=_fetch_remote_report(".html").text, headers=REPORT_HEADERS)
 
     @app.get("/api/report.csv", response_class=PlainTextResponse)
     def api_report_csv() -> PlainTextResponse:
@@ -490,6 +545,7 @@ def launch_gui(
     open_browser: bool = True,
     ca_cert: str | bool | None = None,
     trusted_org_pubkeys: set[str] | None = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> None:
     if handoff_to_running_gui(host, port, initial_oblit=initial_oblit, open_browser=open_browser):
         return
@@ -498,6 +554,7 @@ def launch_gui(
         initial_oblit=initial_oblit,
         ca_cert=ca_cert,
         trusted_org_pubkeys=trusted_org_pubkeys,
+        allowed_hosts={*LOOPBACK_HOSTS, host, socket.gethostname(), *allowed_hosts},
     )
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(f"http://{host}:{port}")).start()

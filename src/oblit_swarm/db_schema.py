@@ -61,7 +61,8 @@ CREATE TABLE IF NOT EXISTS leases (
     last_heartbeat_at REAL NOT NULL,
     progress_pct REAL NOT NULL DEFAULT 0.0,
     stage_note TEXT NOT NULL DEFAULT '',
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    upload_digest TEXT
 );
 
 CREATE TABLE IF NOT EXISTS receipts (
