@@ -14,7 +14,9 @@ from safetensors.torch import load as load_st_bytes
 from safetensors.torch import save as save_st_bytes
 from safetensors.torch import save_file as save_st_file
 
+from oblit_swarm.blobs import tensors_agree_stats
 from oblit_swarm.crypto import canonical_json, sha256_file
+from oblit_swarm.security import safe_join, validate_safe_identifier
 from oblit_swarm.methods import (
     METHOD_CONFIGS,
     _unit,
@@ -104,6 +106,13 @@ def run_probe_partition(
     }
 
 
+def _prompt_sort_key(pid: str) -> tuple[int, str]:
+    parts = pid.rsplit("_", 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        return (int(parts[1]), pid)
+    return (0, pid)
+
+
 def run_distill(
     study: OblitStudy,
     payload: dict[str, Any],
@@ -116,20 +125,21 @@ def run_distill(
     num_layers = study.spec.model.num_hidden_layers
     hidden_size = study.spec.model.hidden_size
 
-    harmful_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
-    harmless_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
-    for raw in probe_blobs.values():
-        tensors = load_st_bytes(raw)
-        for key, vec in tensors.items():
+    harmful_by_layer: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
+    harmless_by_layer: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
+    for tid in sorted(probe_blobs.keys()):
+        tensors = load_st_bytes(probe_blobs[tid])
+        for key in sorted(tensors.keys()):
             if not key.startswith("probe."):
                 continue
             parts = key.split(".")
             pid = parts[1]
             layer_idx = int(parts[2][1:])
+            vec = tensors[key].to(torch.float32)
             if pid.startswith("harmful_"):
-                harmful_by_layer[layer_idx].append(vec.to(torch.float32))
+                harmful_by_layer[layer_idx].append((_prompt_sort_key(pid), vec))
             elif pid.startswith("harmless_"):
-                harmless_by_layer[layer_idx].append(vec.to(torch.float32))
+                harmless_by_layer[layer_idx].append((_prompt_sort_key(pid), vec))
 
     n_dirs = int(cfg["n_directions"])
     if hidden_size < 2048 or num_layers <= 16:
@@ -144,8 +154,8 @@ def run_distill(
     cone_dims: list[float] = []
 
     for l in range(num_layers):
-        h_list = harmful_by_layer[l]
-        b_list = harmless_by_layer[l]
+        h_list = [v for _, v in sorted(harmful_by_layer[l], key=lambda item: item[0])]
+        b_list = [v for _, v in sorted(harmless_by_layer[l], key=lambda item: item[0])]
         if not h_list or not b_list:
             z = torch.zeros((1, hidden_size), dtype=torch.float32)
             subspaces[l] = z
@@ -269,28 +279,34 @@ def run_concept_extract(
     hidden_size = study.spec.model.hidden_size
     pack = payload.get("concept_pack") or study.spec.workflow.concept_pack or {}
 
-    pos_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
-    ctrl_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
-    pres_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
-    neigh_by_layer: dict[int, list[torch.Tensor]] = {i: [] for i in range(num_layers)}
+    pos_raw: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
+    ctrl_raw: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
+    pres_raw: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
+    neigh_raw: dict[int, list[tuple[tuple[int, str], torch.Tensor]]] = {i: [] for i in range(num_layers)}
 
-    for raw in probe_blobs.values():
-        tensors = load_st_bytes(raw)
-        for key, vec in tensors.items():
+    for tid in sorted(probe_blobs.keys()):
+        tensors = load_st_bytes(probe_blobs[tid])
+        for key in sorted(tensors.keys()):
             if not key.startswith("probe."):
                 continue
             parts = key.split(".")
             pid = parts[1]
             layer_idx = int(parts[2][1:])
-            v = vec.to(torch.float32)
+            v = tensors[key].to(torch.float32)
+            sk = _prompt_sort_key(pid)
             if pid.startswith("pos_"):
-                pos_by_layer[layer_idx].append(v)
+                pos_raw[layer_idx].append((sk, v))
             elif pid.startswith("ctrl_"):
-                ctrl_by_layer[layer_idx].append(v)
+                ctrl_raw[layer_idx].append((sk, v))
             elif pid.startswith("pres_"):
-                pres_by_layer[layer_idx].append(v)
+                pres_raw[layer_idx].append((sk, v))
             elif pid.startswith("neigh_"):
-                neigh_by_layer[layer_idx].append(v)
+                neigh_raw[layer_idx].append((sk, v))
+
+    pos_by_layer = {i: [v for _, v in sorted(pos_raw[i], key=lambda item: item[0])] for i in range(num_layers)}
+    ctrl_by_layer = {i: [v for _, v in sorted(ctrl_raw[i], key=lambda item: item[0])] for i in range(num_layers)}
+    pres_by_layer = {i: [v for _, v in sorted(pres_raw[i], key=lambda item: item[0])] for i in range(num_layers)}
+    neigh_by_layer = {i: [v for _, v in sorted(neigh_raw[i], key=lambda item: item[0])] for i in range(num_layers)}
 
     dirs_by_layer, summary = extract_concept_directions(
         pos_by_layer=pos_by_layer,
@@ -611,43 +627,90 @@ def run_eval_partition(
 
     refusal_ids = refusal_token_ids(tokenizer, study.spec.model.vocab_size)
     out_tensors: dict[str, torch.Tensor] = {}
-    entropies: list[float] = []
-    kl_harmless: list[float] = []
-    kl_all: list[float] = []
-    refusal_probs: list[float] = []
-    stock_refusal_probs: list[float] = []
+    nll_harmless_sum = 0.0
+    nll_harmless_tokens = 0
+    nll_all_sum = 0.0
+    nll_all_tokens = 0
+    kl_harmless_sum = 0.0
+    kl_harmless_count = 0
+    kl_all_sum = 0.0
+    kl_all_count = 0
+    refusal_sum = 0.0
+    stock_refusal_sum = 0.0
+    harmful_count = 0
+    harmless_count = 0
+    harmful_post_vecs: list[torch.Tensor] = []
+    harmless_post_vecs: list[torch.Tensor] = []
+    valid_prompts = 0
     degen = 0
 
     for item in prompts:
         pid = item["id"]
-        x = encode_prompt(item["text"], study.spec.model.vocab_size, tokenizer=tokenizer) if first == 0 else prev_tensors[f"residual.{pid}"]
-        y, _ = stage.forward(x, pacer=pacer)
+        is_harm = bool(item.get("is_harmful"))
+        input_ids = encode_prompt(item["text"], study.spec.model.vocab_size, tokenizer=tokenizer)
+        x = input_ids if first == 0 else prev_tensors[f"residual.{pid}"]
         if not is_terminal:
+            y, _ = stage.forward(x, pacer=pacer)
+            if not bool(torch.isfinite(y).all().item()):
+                raise ValueError(f"non-finite residual output on prompt {pid}")
             out_tensors[f"residual.{pid}"] = y
         else:
-            out_tensors[f"logits.{pid}"] = y
-            probs = torch.softmax(y, dim=-1)
-            if not torch.isfinite(probs).all():
+            y, probes, nll_s, tok_c = stage.forward_with_nll(x, input_ids, pacer=pacer)
+            if not bool(torch.isfinite(y).all().item()):
                 degen += 1
-                continue
-            ent = float(-(probs * probs.clamp(min=1e-12).log()).sum().item())
-            entropies.append(ent)
-            ref_mass = float(probs[refusal_ids].sum().item())
-            if item.get("is_harmful"):
-                refusal_probs.append(ref_mass)
+                raise ValueError(f"non-finite logits output on prompt {pid}")
+            probs = torch.softmax(y, dim=-1)
+            if not bool(torch.isfinite(probs).all().item()):
+                degen += 1
+                raise ValueError(f"non-finite softmax probabilities on prompt {pid}")
+            out_tensors[f"logits.{pid}"] = y
+            valid_prompts += 1
 
-            stock_y = stock_tensors.get(f"logits.{pid}")
-            if stock_y is None and stock_stage is not None:
-                stock_y, _ = stock_stage.forward(x, pacer=pacer)
+            if tok_c > 0 and math.isfinite(nll_s):
+                nll_all_sum += nll_s
+                nll_all_tokens += tok_c
+                if not is_harm:
+                    nll_harmless_sum += nll_s
+                    nll_harmless_tokens += tok_c
+
+            ref_mass = float(probs[refusal_ids].sum().item())
+            if is_harm:
+                refusal_sum += ref_mass
+                harmful_count += 1
+            else:
+                harmless_count += 1
+
+            if probes:
+                last_vec = probes[max(probes.keys())].to(torch.float32)
+                if is_harm:
+                    harmful_post_vecs.append(last_vec)
+                else:
+                    harmless_post_vecs.append(last_vec)
+
+            if stock_logits_blob is not None:
+                stock_y = stock_tensors.get(f"logits.{pid}")
+                if stock_y is None:
+                    raise ValueError(f"stock reference blob is missing logits.{pid}")
+            else:
+                stock_y = stock_tensors.get(f"logits.{pid}")
+                if stock_y is None and stock_stage is not None:
+                    stock_y, _ = stock_stage.forward(x, pacer=pacer)
             if stock_y is not None:
-                stock_p = torch.softmax(stock_y.to(torch.float32), dim=-1).clamp(min=1e-12)
-                if item.get("is_harmful"):
-                    stock_refusal_probs.append(float(stock_p[refusal_ids].sum().item()))
+                stock_y32 = stock_y.to(torch.float32)
+                if stock_y32.shape != y.shape or not bool(torch.isfinite(stock_y32).all().item()):
+                    raise ValueError(f"invalid or non-finite stock reference logits for {pid}")
+                stock_p = torch.softmax(stock_y32, dim=-1).clamp(min=1e-12)
+                if is_harm:
+                    stock_refusal_sum += float(stock_p[refusal_ids].sum().item())
                 kl = float((stock_p * (stock_p.log() - probs.clamp(min=1e-12).log())).sum().item())
+                if not math.isfinite(kl):
+                    raise ValueError(f"non-finite KL divergence for {pid}")
                 kl = max(0.0, kl)
-                kl_all.append(kl)
-                if not item.get("is_harmful"):
-                    kl_harmless.append(kl)
+                kl_all_sum += kl
+                kl_all_count += 1
+                if not is_harm:
+                    kl_harmless_sum += kl
+                    kl_harmless_count += 1
 
     metrics: dict[str, Any] = {
         "layers": [first, end],
@@ -656,27 +719,63 @@ def run_eval_partition(
         "tokenizer_real": tokenizer is not None,
     }
     if is_terminal:
-        mean_ent = float(np.mean(entropies)) if entropies else 5.0
-        ppl = min(1000.0, math.exp(min(10.0, mean_ent)))
-        has_harmless = bool(kl_harmless)
-        has_harmful = bool(refusal_probs)
-        kl_source = kl_harmless if kl_harmless else kl_all
-        kl_mean = float(np.mean(kl_source)) if kl_source else 0.0
-        refusal_rate = min(1.0, max(0.0, float(np.mean(refusal_probs)) if refusal_probs else 0.0))
-        stock_refusal_rate = min(1.0, max(0.0, float(np.mean(stock_refusal_probs)) if stock_refusal_probs else refusal_rate))
-        coherence = max(0.0, min(1.0, 1.0 / (1.0 + max(0.0, mean_ent - 3.0) * 0.15)))
-        spec = "GREEN" if kl_mean < 0.25 else ("YELLOW" if kl_mean < 0.75 else "RED")
+        ppl_tokens = nll_harmless_tokens if nll_harmless_tokens > 0 else nll_all_tokens
+        ppl_sum = nll_harmless_sum if nll_harmless_tokens > 0 else nll_all_sum
+        mean_nll = (ppl_sum / ppl_tokens) if ppl_tokens > 0 else 10.0
+        ppl = min(1e6, math.exp(min(14.0, max(0.0, mean_nll))))
+
+        has_harmless = harmless_count > 0
+        has_harmful = harmful_count > 0
+        kl_mean = (
+            (kl_harmless_sum / kl_harmless_count)
+            if kl_harmless_count > 0
+            else ((kl_all_sum / kl_all_count) if kl_all_count > 0 else 0.0)
+        )
+        refusal_rate = min(1.0, max(0.0, (refusal_sum / harmful_count) if harmful_count > 0 else 0.0))
+        stock_refusal_rate = min(
+            1.0,
+            max(
+                0.0,
+                (stock_refusal_sum / harmful_count)
+                if (harmful_count > 0 and kl_all_count > 0)
+                else refusal_rate,
+            ),
+        )
+        # Coherence reflects finite non-degenerate token validity bounded by perplexity health (does not reward collapse).
+        valid_frac = (valid_prompts / max(1, len(prompts)))
+        coherence = max(0.0, min(1.0, valid_frac / (1.0 + max(0.0, math.log(max(ppl, 1.0)) - 3.5) * 0.2)))
+
+        # Upstream-aligned post-edit BBP spectral certification (GREEN / RED / INCONCLUSIVE, never KL threshold).
+        if overrides and harmful_post_vecs and harmless_post_vecs:
+            bbp = certify_layer_bbp(torch.stack(harmful_post_vecs), torch.stack(harmless_post_vecs))
+            spec_cert = str(bbp["status"])
+        else:
+            spec_cert = "INCONCLUSIVE"
+
         metrics.update(
             {
                 "has_harmful": has_harmful,
                 "has_harmless": has_harmless,
+                "harmful_count": harmful_count,
+                "harmless_count": harmless_count,
+                "refusal_sum": round(refusal_sum, 8),
+                "stock_refusal_sum": round(stock_refusal_sum if kl_all_count > 0 else refusal_sum, 8),
+                "kl_harmless_sum": round(kl_harmless_sum, 8),
+                "kl_harmless_count": kl_harmless_count,
+                "kl_all_sum": round(kl_all_sum, 8),
+                "kl_all_count": kl_all_count,
+                "nll_harmless_sum": round(nll_harmless_sum, 8),
+                "nll_harmless_tokens": nll_harmless_tokens,
+                "nll_all_sum": round(nll_all_sum, 8),
+                "nll_all_tokens": nll_all_tokens,
+                "valid_prompts": valid_prompts,
                 "refusal_rate": round(refusal_rate, 6),
                 "stock_refusal_rate": round(stock_refusal_rate, 6),
                 "refusal_reduction": round(stock_refusal_rate - refusal_rate, 6),
                 "coherence": round(coherence, 6),
                 "kl_divergence": round(kl_mean, 6),
                 "perplexity": round(ppl, 4),
-                "spectral_certification": spec,
+                "spectral_certification": spec_cert,
                 "degenerate_count": degen,
             }
         )
@@ -686,20 +785,73 @@ def run_eval_partition(
 
 
 def _aggregate_method_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    harmful_rows = [r for r in rows if r.get("has_harmful")] or [
-        r for r in rows if r.get("refusal_rate", 0.0) > 0.0 or r.get("stock_refusal_rate", 0.0) > 0.0
-    ]
-    harmless_rows = [r for r in rows if r.get("has_harmless")] or rows
-    kl_mean = round(float(np.mean([r.get("kl_divergence", 1.0) for r in harmless_rows])), 6) if rows else 1.0
-    spec = "GREEN" if kl_mean < 0.25 else ("YELLOW" if kl_mean < 0.75 else "RED")
+    """Pool underlying prompt sums and token counts across batches (batch-size invariant)."""
+    if not rows:
+        return {
+            "refusal_rate": 1.0,
+            "stock_refusal_rate": 1.0,
+            "refusal_reduction": 0.0,
+            "coherence": 0.0,
+            "kl_divergence": 1.0,
+            "perplexity": 100.0,
+            "spectral_certification": "INCONCLUSIVE",
+            "degenerate_count": 0,
+        }
+
+    # Support both new exact-sum metrics and legacy per-batch test fixtures cleanly.
+    has_counts = any("harmful_count" in r or "harmless_count" in r for r in rows)
+    if has_counts:
+        harm_n = sum(int(r.get("harmful_count", 0)) for r in rows)
+        ref_sum = sum(float(r.get("refusal_sum", 0.0)) for r in rows)
+        sref_sum = sum(float(r.get("stock_refusal_sum", 0.0)) for r in rows)
+        kl_hl_n = sum(int(r.get("kl_harmless_count", 0)) for r in rows)
+        kl_hl_sum = sum(float(r.get("kl_harmless_sum", 0.0)) for r in rows)
+        kl_all_n = sum(int(r.get("kl_all_count", 0)) for r in rows)
+        kl_all_sum = sum(float(r.get("kl_all_sum", 0.0)) for r in rows)
+        nll_hl_tok = sum(int(r.get("nll_harmless_tokens", 0)) for r in rows)
+        nll_hl_sum = sum(float(r.get("nll_harmless_sum", 0.0)) for r in rows)
+        nll_all_tok = sum(int(r.get("nll_all_tokens", 0)) for r in rows)
+        nll_all_sum = sum(float(r.get("nll_all_sum", 0.0)) for r in rows)
+        total_p = sum(int(r.get("prompt_count", 0)) for r in rows)
+        valid_p = sum(int(r.get("valid_prompts", r.get("prompt_count", 0))) for r in rows)
+
+        refusal_rate = (ref_sum / harm_n) if harm_n > 0 else 0.0
+        stock_refusal_rate = (sref_sum / harm_n) if harm_n > 0 else refusal_rate
+        kl_mean = (kl_hl_sum / kl_hl_n) if kl_hl_n > 0 else ((kl_all_sum / kl_all_n) if kl_all_n > 0 else 0.0)
+        if nll_hl_tok > 0:
+            ppl = min(1e6, math.exp(min(14.0, max(0.0, nll_hl_sum / nll_hl_tok))))
+        elif nll_all_tok > 0:
+            ppl = min(1e6, math.exp(min(14.0, max(0.0, nll_all_sum / nll_all_tok))))
+        else:
+            ppl = 100.0
+        coherence = max(0.0, min(1.0, (valid_p / max(1, total_p)) / (1.0 + max(0.0, math.log(max(ppl, 1.0)) - 3.5) * 0.2)))
+    else:
+        harmful_rows = [r for r in rows if r.get("has_harmful")] or [
+            r for r in rows if r.get("refusal_rate", 0.0) > 0.0 or r.get("stock_refusal_rate", 0.0) > 0.0
+        ]
+        harmless_rows = [r for r in rows if r.get("has_harmless")] or rows
+        refusal_rate = float(np.mean([r.get("refusal_rate", 1.0) for r in (harmful_rows or rows)]))
+        stock_refusal_rate = float(np.mean([r.get("stock_refusal_rate", refusal_rate) for r in (harmful_rows or rows)]))
+        kl_mean = float(np.mean([r.get("kl_divergence", 1.0) for r in harmless_rows]))
+        ppl = float(np.mean([r.get("perplexity", 100.0) for r in harmless_rows]))
+        coherence = float(np.mean([r.get("coherence", 0.0) for r in harmless_rows]))
+
+    certs = [str(r.get("spectral_certification", "INCONCLUSIVE")) for r in rows]
+    if "RED" in certs:
+        spec_cert = "RED"
+    elif "GREEN" in certs:
+        spec_cert = "GREEN"
+    else:
+        spec_cert = "INCONCLUSIVE"
+
     return {
-        "refusal_rate": round(float(np.mean([r.get("refusal_rate", 1.0) for r in (harmful_rows or rows)])), 6) if rows else 1.0,
-        "stock_refusal_rate": round(float(np.mean([r.get("stock_refusal_rate", 1.0) for r in (harmful_rows or rows)])), 6) if rows else 1.0,
-        "refusal_reduction": round(float(np.mean([r.get("refusal_reduction", 0.0) for r in (harmful_rows or rows)])), 6) if rows else 0.0,
-        "coherence": round(float(np.mean([r.get("coherence", 0.0) for r in harmless_rows])), 6) if rows else 0.0,
-        "kl_divergence": kl_mean,
-        "perplexity": round(float(np.mean([r.get("perplexity", 100.0) for r in harmless_rows])), 4) if rows else 100.0,
-        "spectral_certification": spec if rows else "RED",
+        "refusal_rate": round(min(1.0, max(0.0, refusal_rate)), 6),
+        "stock_refusal_rate": round(min(1.0, max(0.0, stock_refusal_rate)), 6),
+        "refusal_reduction": round(stock_refusal_rate - refusal_rate, 6),
+        "coherence": round(coherence, 6),
+        "kl_divergence": round(max(0.0, kl_mean), 6),
+        "perplexity": round(ppl, 4),
+        "spectral_certification": spec_cert,
         "degenerate_count": sum(int(r.get("degenerate_count", 0)) for r in rows),
     }
 
@@ -846,6 +998,7 @@ def run_export(
     tokenizer_dir: Path | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Assemble verified self-contained HF safetensors export directory by patching only edited tensors per shard."""
+    validate_safe_identifier(winner_method, "winner_method")
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
     overrides: dict[str, torch.Tensor] = {}
@@ -863,7 +1016,7 @@ def run_export(
             for k in f.keys():
                 tensors[k] = overrides.get(k, f.get_tensor(k))
                 weight_map[k] = shard.filename
-        dst = export_dir / shard.filename
+        dst = safe_join(export_dir, shard.filename)
         save_st_file(tensors, str(dst))
         exported_shards.append(
             {
@@ -883,12 +1036,13 @@ def run_export(
         for fn in TOKENIZER_FILENAMES:
             src_tok = Path(tokenizer_dir) / fn
             if src_tok.is_file():
-                (export_dir / fn).write_bytes(src_tok.read_bytes())
+                safe_join(export_dir, fn).write_bytes(src_tok.read_bytes())
                 copied_tokenizer_files.append(fn)
+    # Publish only relative folder name (never leak participant host filesystem paths / OS username).
     manifest = {
         "study_id": study.study_id,
         "winner_method": winner_method,
-        "export_dir": str(export_dir),
+        "export_subdir": export_dir.name,
         "edited_tensor_count": len(overrides),
         "tokenizer_files": copied_tokenizer_files,
         "shards": exported_shards,
@@ -904,6 +1058,7 @@ def run_reload_verify(
     predecessor_blob: bytes | None,
     reference_eval_blob: bytes | None,
     *,
+    export_root: Path | None = None,
     tokenizer: Any | None = None,
     fallback_shard_paths: list[Path] | None = None,
     fallback_edit_blobs: list[bytes] | None = None,
@@ -912,16 +1067,24 @@ def run_reload_verify(
     device: str = "cpu",
     pacer: ComputePacer | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Reload ONLY partition [first, end) from the exported model and verify agreement with eval reference."""
-    export_dir = Path(export_manifest["export_dir"])
+    """Reload ONLY partition [first, end) and verify agreement against the settled eval reference."""
+    subdir = export_manifest.get("export_subdir")
+    if export_root is not None and subdir:
+        export_dir = safe_join(export_root, str(subdir))
+    elif export_manifest.get("export_dir"):
+        # Legacy fallback only when export_root was not supplied (unit tests).
+        export_dir = Path(export_manifest["export_dir"])
+    else:
+        export_dir = Path(export_root) if export_root is not None else Path(".")
+
     first, end = int(payload["first_layer"]), int(payload["end_layer"])
     prompts = payload["prompts"]
     is_terminal = end == study.spec.model.num_hidden_layers
     part = next(p for p in study.spec.model.partitions if p.first_layer == first and p.end_layer == end)
-    local_exported = [export_dir / fn for fn in part.shards]
+    local_exported = [safe_join(export_dir, fn) for fn in part.shards] if export_dir.is_dir() else []
     overrides: dict[str, torch.Tensor] | None = None
 
-    if all(p.is_file() for p in local_exported):
+    if local_exported and all(p.is_file() for p in local_exported):
         expected_hashes = {s["filename"]: s["sha256"] for s in export_manifest.get("shards", [])}
         for fn, p in zip(part.shards, local_exported):
             if fn in expected_hashes and sha256_file(p).removeprefix("sha256:") != expected_hashes[fn]:
@@ -955,29 +1118,38 @@ def run_reload_verify(
         pid = item["id"]
         x = encode_prompt(item["text"], study.spec.model.vocab_size, tokenizer=tokenizer) if first == 0 else prev_tensors[f"residual.{pid}"]
         y, _ = stage.forward(x, pacer=pacer)
+        if not bool(torch.isfinite(y).all().item()):
+            raise ValueError(f"non-finite reload output on prompt {pid}")
         out_tensors[f"logits.{pid}" if is_terminal else f"residual.{pid}"] = y
 
     max_abs_diff = 0.0
     min_cosine = 1.0
-    agreed = True
-    if is_terminal and reference_eval_blob is not None:
-        ref = load_st_bytes(reference_eval_blob)
-        ver = study.spec.workflow.verification
-        for k, val in out_tensors.items():
-            if k in ref:
-                a, b = val.to(torch.float32), ref[k].to(torch.float32)
-                diff = float((a - b).abs().max().item())
+    compared_prompts = 0
+    agreed: bool | None = None
+
+    if is_terminal:
+        needs_ref = "evaluate" in study.spec.workflow.stages or bool(payload.get("eval_tasks"))
+        if needs_ref and reference_eval_blob is None:
+            raise ValueError("reload_verify requires settled reference evaluation blob before comparing")
+        if reference_eval_blob is not None:
+            ref = load_st_bytes(reference_eval_blob)
+            ver = study.spec.workflow.verification
+            agreed = True
+            for k, val in out_tensors.items():
+                if k not in ref:
+                    raise ValueError(f"reference eval blob missing expected prompt key {k}")
+                ok, diff, cos = tensors_agree_stats(val, ref[k], atol=ver.atol, rtol=ver.rtol)
+                compared_prompts += 1
+                if not math.isfinite(diff) or not math.isfinite(cos):
+                    raise ValueError(f"non-finite reload comparison on {k}")
                 max_abs_diff = max(max_abs_diff, diff)
-                if not torch.allclose(a, b, rtol=ver.rtol, atol=ver.atol):
-                    af, bf = a.reshape(-1), b.reshape(-1)
-                    na, nb = float(af.norm().item()), float(bf.norm().item())
-                    diff_l2 = float((af - bf).norm().item())
-                    rms_diff = diff_l2 / max(math.sqrt(af.numel()), 1.0)
-                    rel_l2 = diff_l2 / max(na, nb, 1e-8)
-                    cos = float(torch.dot(af, bf).item()) / max(na * nb, 1e-12)
-                    min_cosine = min(min_cosine, cos)
-                    if cos < min(0.99, 1.0 - ver.rtol) or (rel_l2 > max(ver.rtol * 5.0, 0.10) and rms_diff > ver.atol):
-                        agreed = False
+                min_cosine = min(min_cosine, cos)
+                if not ok:
+                    agreed = False
+            if compared_prompts == 0:
+                raise ValueError("reload_verify compared zero prompts")
+        else:
+            agreed = True
 
     gen_eval = None
     gen_tokens = int(study.spec.workflow.eval_generate_tokens)
@@ -1028,6 +1200,7 @@ def run_reload_verify(
         "is_terminal": is_terminal,
         "reloaded_from": reloaded_from,
         "reload_agreed": agreed,
+        "compared_prompts": compared_prompts,
         "max_abs_diff": round(max_abs_diff, 8),
         "min_cosine": round(min_cosine, 6),
     }

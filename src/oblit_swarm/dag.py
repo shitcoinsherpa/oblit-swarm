@@ -56,6 +56,7 @@ def _add_stock_eval_chain(
     partitions = model.partitions
     num_parts = len(partitions)
     batch_size = wf.prompt_batch_size
+    witness_target = wf.verification.witness_count
     num_eval_batches = max(1, math.ceil(len(eval_prompts) / batch_size))
     stock_terminal_ids: dict[int, str] = {}
     for b in range(num_eval_batches):
@@ -75,7 +76,7 @@ def _add_stock_eval_chain(
                     required_vram_mb=part.estimated_vram_mb,
                     required_ram_mb=part.estimated_ram_mb,
                     required_disk_mb=part.estimated_disk_mb,
-                    witness_target=1,
+                    witness_target=witness_target,
                     payload={
                         "method": "stock",
                         "first_layer": part.first_layer,
@@ -204,11 +205,10 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
     # Workflow 1: Ablation Study Preset (layer_removal, head_pruning, ffn_ablation, embedding_ablation)
     # ------------------------------------------------------------------
     if wf.kind == "study_preset":
-        stock_terminal_ids = _add_stock_eval_chain(study, eval_prompts, tasks)
-        # Use harmless eval batch (or first eval batch) for perplexity/KL sensitivity measurement.
+        # Build stock baseline strictly on the exact harmless batch evaluated by every ablation component.
         harmless_batch = [p for p in eval_prompts if not p["is_harmful"]][:batch_size] or eval_prompts[:batch_size]
-        stock_ref_batch = 1 if (1 in stock_terminal_ids and any(not p["is_harmful"] for p in eval_prompts[batch_size : 2 * batch_size])) else 0
-        stock_ref_tid = stock_terminal_ids[stock_ref_batch]
+        stock_terminal_ids = _add_stock_eval_chain(study, harmless_batch, tasks)
+        stock_ref_tid = stock_terminal_ids[0]
         strategies = list(wf.strategies) or list(STUDY_PRESETS.get(wf.preset or "quick", STUDY_PRESETS["quick"])["strategies"])
         num_heads = int(model.config_json.get("num_attention_heads", 8))
         ab_specs = enumerate_ablation_specs(
@@ -264,7 +264,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                 required_vram_mb=0,
                 required_ram_mb=256,
                 required_disk_mb=128,
-                witness_target=1,
+                witness_target=witness_target,
                 payload={
                     "preset": wf.preset or "custom",
                     "strategies": strategies,
@@ -333,7 +333,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                 required_vram_mb=0,
                 required_ram_mb=512,
                 required_disk_mb=256,
-                witness_target=1,
+                witness_target=witness_target,
                 payload={"probe_tasks": probe_ids, "concept_pack": pack},
             )
         )
@@ -435,7 +435,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                     required_vram_mb=part.estimated_vram_mb,
                     required_ram_mb=part.estimated_ram_mb,
                     required_disk_mb=part.estimated_disk_mb,
-                    witness_target=1,
+                    witness_target=witness_target,
                     payload={
                         "first_layer": part.first_layer,
                         "end_layer": part.end_layer,
@@ -511,7 +511,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                 required_vram_mb=0,
                 required_ram_mb=512,
                 required_disk_mb=256,
-                witness_target=1,
+                witness_target=witness_target,
                 payload={"method": "optimized", "probe_tasks": list(probe_ids_all)},
             )
         )
@@ -549,7 +549,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                 required_vram_mb=0,
                 required_ram_mb=256,
                 required_disk_mb=128,
-                witness_target=1,
+                witness_target=witness_target,
                 payload={
                     "n_trials": n_trials,
                     "wave_size": wave_size,
@@ -601,7 +601,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                     required_vram_mb=part.estimated_vram_mb,
                     required_ram_mb=part.estimated_ram_mb,
                     required_disk_mb=part.estimated_disk_mb,
-                    witness_target=1,
+                    witness_target=witness_target,
                     payload={
                         "first_layer": part.first_layer,
                         "end_layer": part.end_layer,
@@ -632,7 +632,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                     required_vram_mb=0,
                     required_ram_mb=512,
                     required_disk_mb=256,
-                    witness_target=1,
+                    witness_target=witness_target,
                     payload={
                         "method": method,
                         "method_overrides": wf.custom_method_params.get(method, {}),
@@ -735,14 +735,19 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                 required_vram_mb=0,
                 required_ram_mb=256,
                 required_disk_mb=128,
-                witness_target=1,
+                witness_target=witness_target,
                 payload={"methods": list(wf.methods), "eval_tasks": eval_terminal_ids},
             )
         )
 
     export_id: str | None = None
     if "export" in stages:
-        export_deps = (select_id,) if select_id else tuple(t for m in wf.methods for t in edit_ids[m])
+        if select_id:
+            export_deps: tuple[str, ...] = (select_id,)
+        else:
+            ev_deps = [t for m in wf.methods for t in eval_terminal_ids[m]]
+            ed_deps = [t for m in wf.methods for t in edit_ids[m]]
+            export_deps = tuple(dict.fromkeys(ed_deps + ev_deps))
         total_disk_mb = max(512, int(sum(s.size_bytes for s in model.shards) / (1024 * 1024) * 1.25))
         export_id = "export"
         tasks.append(
@@ -773,6 +778,10 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
             deps_list = [export_id]
             if part.index > 0:
                 deps_list.append(f"reload:p{part.index - 1}")
+            if part.index == num_parts - 1 and not select_id and eval_terminal_ids.get(wf.methods[0]):
+                first_eval = eval_terminal_ids[wf.methods[0]][0]
+                if first_eval not in deps_list:
+                    deps_list.append(first_eval)
             tasks.append(
                 TaskSpec(
                     task_id=tid,
@@ -785,7 +794,7 @@ def build_task_dag(study: OblitStudy) -> list[TaskSpec]:
                     required_vram_mb=part.estimated_vram_mb,
                     required_ram_mb=part.estimated_ram_mb,
                     required_disk_mb=part.estimated_disk_mb,
-                    witness_target=1,
+                    witness_target=witness_target,
                     payload={
                         "first_layer": part.first_layer,
                         "end_layer": part.end_layer,

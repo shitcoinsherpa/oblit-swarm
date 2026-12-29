@@ -17,7 +17,7 @@ class ResourceLimits:
     """Participant-selected concurrent resource limits (no time budget)."""
 
     cpu_cores: float = 2.0
-    ram_gb: float = 8.0
+    ram_gb: float = 12.0
     gpu_vram_gb: float = 8.0
     gpu_compute_pct: int = 100
     disk_gb: float = 20.0
@@ -29,7 +29,7 @@ class ResourceLimits:
     def from_dict(cls, data: dict[str, Any]) -> "ResourceLimits":
         return cls(
             cpu_cores=max(0.5, float(data.get("cpu_cores", 2.0))),
-            ram_gb=max(0.5, float(data.get("ram_gb", 8.0))),
+            ram_gb=max(0.5, float(data.get("ram_gb", 12.0))),
             gpu_vram_gb=max(0.0, float(data.get("gpu_vram_gb", 8.0))),
             gpu_compute_pct=max(10, min(100, int(data.get("gpu_compute_pct", 100)))),
             disk_gb=max(1.0, float(data.get("disk_gb", 20.0))),

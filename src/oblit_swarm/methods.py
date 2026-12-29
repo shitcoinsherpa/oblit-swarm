@@ -749,6 +749,24 @@ def apply_subspace_edit(
     """Apply upstream rank-k weight surgery with norm preservation, sparse surgery, head surgery, and neuron masking."""
     orig_dtype = weight.dtype
     w = weight.to(torch.float32).clone()
+    if w.ndim == 3:
+        # Fused 3D MoE expert parameter (num_experts, out_dim, in_dim): edit each expert slice independently.
+        edited_slices = [
+            apply_subspace_edit(
+                w[e],
+                subspace,
+                reg=reg,
+                norm_preserve=norm_preserve,
+                sparse_surgery=sparse_surgery,
+                safety_neuron_masking=safety_neuron_masking,
+                attention_head_surgery=False,
+                num_heads=num_heads,
+                is_ffn_out=is_ffn_out,
+                is_attn_out=False,
+            )
+            for e in range(w.shape[0])
+        ]
+        return torch.stack(edited_slices, dim=0).to(orig_dtype).contiguous()
     if w.ndim != 2:
         return weight.clone()
 

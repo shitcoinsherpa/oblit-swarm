@@ -1,10 +1,11 @@
-"""Unified CLI for OBLITERATUS Swarm (coordinator, worker, organizer, GUI)."""
+"""Unified CLI for OBLITERATUS Swarm (coordinator, worker, organizer, exporter, GUI)."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Sequence
 
@@ -14,15 +15,25 @@ import uvicorn
 from oblit_swarm import __version__
 from oblit_swarm.coordinator import create_coordinator_app
 from oblit_swarm.crypto import KeyPair
+from oblit_swarm.exporter import export_study_from_coordinator
 from oblit_swarm.gui import launch_gui
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.resources import ResourceLimits, verify_partial_gpu_limit
-from oblit_swarm.spec import RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
+from oblit_swarm.security import build_ssl_context
+from oblit_swarm.spec import VALID_COMPUTE_DTYPES, RoutingBlock, load_oblit, rotate_routing, save_oblit, sign_study
 from oblit_swarm.worker import SwarmWorker
+from oblit_swarm.workflows import WORKFLOW_DEFINITIONS
 
 
 def _default_state_dir() -> Path:
     return Path.home() / ".oblit-swarm"
+
+
+def _normalize_pubkeys(keys: Sequence[str] | None) -> set[str] | None:
+    if not keys:
+        return None
+    norm = {k.strip().lower() for k in keys if k and k.strip()}
+    return norm or None
 
 
 def _load_prompt_list(path: str | None) -> list[str] | None:
@@ -53,7 +64,7 @@ def _parse_n_prompts(raw: str | None) -> int | None:
         return None
     s = str(raw).strip().lower()
     if s in ("all", "full", "max"):
-        return 0  # resolve_study_prompts treats <=0 as full dataset
+        return 0
     return int(s)
 
 
@@ -64,7 +75,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
             repo_name=args.repo,
             revision=args.revision,
             target_vram_mb=args.target_vram_mb,
+            target_ram_mb=args.target_ram_mb,
             layers_per_partition=args.layers_per_partition,
+            compute_dtype=args.compute_dtype,
         )
     elif args.local_model_dir:
         model = resolve_local_model(
@@ -72,14 +85,18 @@ def _cmd_create(args: argparse.Namespace) -> int:
             repo_name=args.repo,
             revision=args.revision,
             target_vram_mb=args.target_vram_mb,
+            target_ram_mb=args.target_ram_mb,
             layers_per_partition=args.layers_per_partition,
+            compute_dtype=args.compute_dtype,
         )
     else:
         model = resolve_hf_model(
             args.repo,
             revision=args.revision,
             target_vram_mb=args.target_vram_mb,
+            target_ram_mb=args.target_ram_mb,
             layers_per_partition=args.layers_per_partition,
+            compute_dtype=args.compute_dtype,
             hf_token=args.hf_token,
         )
     methods = [m.strip() for m in args.methods.split(",") if m.strip()] if args.methods else None
@@ -113,10 +130,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
         eval_generate_tokens=args.eval_generate_tokens,
         eval_generate_count=args.eval_generate_count,
         org_name=args.org_name,
-        issued_by_email=args.issued_by_email,
         prompt_batch_size=args.batch_size,
         witness_count=args.witness_count,
         require_distinct_host=not args.allow_same_host_witness,
+        compute_dtype=args.compute_dtype,
     )
     routing = RoutingBlock(trackers=args.tracker, mirrors=args.mirror or [])
     org_key = KeyPair.load_or_create(Path(args.org_key))
@@ -127,7 +144,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             f"{args.tracker[0].rstrip('/')}/v1/studies",
             json=study.model_dump(mode="json"),
             timeout=15.0,
-            verify=args.ca_cert or True,
+            verify=build_ssl_context(args.ca_cert),
         )
         r.raise_for_status()
     print(
@@ -137,10 +154,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 "output": str(out),
                 "bytes": out.stat().st_size,
                 "partitions": len(model.partitions),
+                "compute_dtype": spec.workflow.verification.compute_dtype,
+                "min_worker_requirements": study.max_partition_requirements(),
                 "prompt_source": spec.workflow.prompt_source,
                 "probe_pairs": len(spec.workflow.harmful_prompts),
                 "eval_prompts": len(spec.workflow.eval_prompts),
-                "issued_by_email": spec.issued_by_email,
+                "tokenizer_files_pinned": len(model.tokenizer_files),
             },
             indent=2,
         )
@@ -148,9 +167,27 @@ def _cmd_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    trusted = _normalize_pubkeys(args.trusted_org_pubkey)
+    manifest = export_study_from_coordinator(
+        args.tracker,
+        args.study_id,
+        Path(args.out_dir),
+        method=args.method,
+        cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        local_source_dir=Path(args.local_source_dir) if args.local_source_dir else None,
+        hf_token=args.hf_token,
+        ca_cert=args.ca_cert or True,
+        trusted_org_pubkeys=trusted,
+        disk_gb=args.disk_gb,
+    )
+    print(json.dumps(manifest, indent=2))
+    return 0
+
+
 def _cmd_report(args: argparse.Namespace) -> int:
     url = f"{args.tracker.rstrip('/')}/v1/studies/{args.study_id}/report"
-    r = httpx.get(url, timeout=30.0, verify=args.ca_cert or True)
+    r = httpx.get(url, timeout=30.0, verify=build_ssl_context(args.ca_cert))
     r.raise_for_status()
     rep = r.json()
     out_dir = Path(args.out_dir)
@@ -165,10 +202,11 @@ def _cmd_report(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "study_id": args.study_id,
+                "status": rep["results_json"].get("status"),
+                "reload_verification": rep["results_json"].get("reload_verification"),
                 "results_json": str(j_path),
                 "results_csv": str(c_path),
                 "report_html": str(h_path),
-                "summary": rep["results_json"].get("summary", {}),
             },
             indent=2,
         )
@@ -186,7 +224,7 @@ def _cmd_rotate(args: argparse.Namespace) -> int:
 
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
+    trusted = _normalize_pubkeys(args.trusted_org_pubkey)
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
     print(
         json.dumps(
@@ -197,17 +235,21 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 "org_name": study.spec.org_name,
                 "issued_by_email": study.spec.issued_by_email,
                 "org_pubkey": study.signatures.org_pubkey,
+                "signer_trusted": bool(trusted and study.signatures.org_pubkey.lower() in trusted),
                 "model": {
                     "repo": study.spec.model.repo,
                     "revision": study.spec.model.revision,
                     "model_type": study.spec.model.model_type,
                     "layers": study.spec.model.num_hidden_layers,
                     "shards": len(study.spec.model.shards),
+                    "tokenizer_files": [t.filename for t in study.spec.model.tokenizer_files],
                 },
                 "workflow": {
                     "kind": study.spec.workflow.kind,
                     "methods": study.spec.workflow.methods,
                     "stages": study.spec.workflow.stages,
+                    "compute_dtype": study.spec.workflow.verification.compute_dtype,
+                    "witness_count": study.spec.workflow.verification.witness_count,
                     "prompt_source": study.spec.workflow.prompt_source,
                     "probe_pairs": len(study.spec.workflow.harmful_prompts),
                     "eval_prompts": len(study.spec.workflow.eval_prompts),
@@ -215,6 +257,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
                 },
                 "requirements": study.max_partition_requirements(),
                 "trackers": study.routing.trackers,
+                "mirrors": study.routing.mirrors,
             },
             indent=2,
         )
@@ -223,17 +266,22 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    trusted = {k.strip().lower() for k in (args.trusted_org_pubkey or []) if k.strip()}
+    trusted = _normalize_pubkeys(args.trusted_org_pubkey) or set()
     env_trusted = os.environ.get("OBLIT_TRUSTED_ORG_PUBKEYS", "").strip()
     if env_trusted:
         trusted.update(k.strip().lower() for k in env_trusted.split(",") if k.strip())
+
+    allowed_workers = _normalize_pubkeys(args.allowed_worker_pubkey)
 
     app = create_coordinator_app(
         Path(args.data_dir),
         mirror_dir=Path(args.mirror_dir) if args.mirror_dir else None,
         stale_lease_seconds=args.stale_lease_seconds,
         trusted_org_pubkeys=trusted or None,
+        allowed_worker_pubkeys=allowed_workers,
         local_studies_only=args.local_studies_only,
+        max_blob_mb=args.max_blob_mb,
+        max_blob_store_gb=args.max_blob_store_gb,
     )
     if args.oblit:
         for p in args.oblit:
@@ -252,8 +300,31 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_join(args: argparse.Namespace) -> int:
-    trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
+    trusted = _normalize_pubkeys(args.trusted_org_pubkey)
     study = load_oblit(Path(args.file), trusted_org_pubkeys=trusted)
+    signer_trusted = bool(trusted and study.signatures.org_pubkey.lower() in trusted)
+    if not signer_trusted and not args.allow_untrusted_signer:
+        print(
+            f"WARNING: Study signer {study.signatures.org_pubkey[:16]} ({study.spec.org_name}) is NOT pinned via --trusted-org-pubkey.\n"
+            f"  Model:    {study.spec.model.repo}@{study.spec.model.revision[:12]}\n"
+            f"  Trackers: {', '.join(study.routing.trackers)}\n"
+            f"  Mirrors:  {', '.join(study.routing.mirrors) or '(none)'}\n"
+            f"  Prompts:  {len(study.spec.workflow.harmful_prompts)} probe pairs, {len(study.spec.workflow.eval_prompts)} eval",
+            file=sys.stderr,
+            flush=True,
+        )
+        if sys.stdin.isatty():
+            ans = input("Join this untrusted study? [y/N]: ").strip().lower()
+            if ans not in ("y", "yes"):
+                print("Aborted.", file=sys.stderr)
+                return 2
+        else:
+            print(
+                "Refusing unattended join of unpinned signer. Pass --trusted-org-pubkey <hex> or --allow-untrusted-signer.",
+                file=sys.stderr,
+            )
+            return 2
+
     limits = ResourceLimits(
         cpu_cores=args.cpu_cores,
         ram_gb=args.ram_gb,
@@ -272,14 +343,15 @@ def _cmd_join(args: argparse.Namespace) -> int:
         device_override=args.device,
         hf_token=args.hf_token,
         ca_cert=args.ca_cert or True,
+        log_stderr=not args.quiet,
     )
     res = worker.run_until_complete(max_idle_polls=args.max_idle_polls)
     print(json.dumps(res, indent=2))
-    return 0
+    return 1 if res.get("status") == "failed" else 0
 
 
 def _cmd_gui(args: argparse.Namespace) -> int:
-    trusted = set(args.trusted_org_pubkey) if args.trusted_org_pubkey else None
+    trusted = _normalize_pubkeys(args.trusted_org_pubkey)
     launch_gui(
         Path(args.state_dir),
         initial_oblit=Path(args.file) if args.file else None,
@@ -304,7 +376,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create = sub.add_parser("create", help="Resolve HF model and sign a .oblit study")
     p_create.add_argument("repo", help="Hugging Face URL or org/model")
     p_create.add_argument("--revision", default="main")
-    p_create.add_argument("--workflow", default="abliterate")
+    p_create.add_argument("--workflow", default="abliterate", choices=sorted(WORKFLOW_DEFINITIONS))
     p_create.add_argument("--methods", default=None)
     p_create.add_argument("--method-params", default=None, help="JSON object or @file mapping method -> param overrides")
     p_create.add_argument("--preset", default=None)
@@ -326,12 +398,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--eval-generate-count", type=int, default=16, help="Total held-out prompts graded with multi-token generation")
     p_create.add_argument("--title", default="")
     p_create.add_argument("--org-name", default="Community")
-    p_create.add_argument("--issued-by-email", default=None)
     p_create.add_argument("--org-key", default=str(_default_state_dir() / "org.key"))
     p_create.add_argument("--tracker", action="append", required=True)
     p_create.add_argument("--mirror", action="append", default=[])
-    p_create.add_argument("--target-vram-mb", type=int, default=8192)
+    p_create.add_argument("--target-vram-mb", type=int, default=6144)
+    p_create.add_argument("--target-ram-mb", type=int, default=None)
     p_create.add_argument("--layers-per-partition", type=int, default=None)
+    p_create.add_argument("--compute-dtype", default="bfloat16", choices=sorted(VALID_COMPUTE_DTYPES))
     p_create.add_argument("--batch-size", type=int, default=32)
     p_create.add_argument("--witness-count", type=int, default=2)
     p_create.add_argument("--allow-same-host-witness", action="store_true")
@@ -342,6 +415,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--register", action="store_true")
     p_create.add_argument("-o", "--output", required=True)
     p_create.set_defaults(func=_cmd_create)
+
+    p_exp = sub.add_parser("export", help="Download verified winning edit blobs and assemble the finished HF safetensors model locally")
+    p_exp.add_argument("tracker", help="Coordinator base URL")
+    p_exp.add_argument("study_id", help="Study ID (sha256:...)")
+    p_exp.add_argument("--out-dir", required=True, help="Output directory for reconstructed HF safetensors model")
+    p_exp.add_argument("--method", default=None, help="Explicit method/trial to export (defaults to winning candidate)")
+    p_exp.add_argument("--cache-dir", default=None, help="Optional shard cache directory")
+    p_exp.add_argument("--local-source-dir", default=None, help="Optional local mirror of base shards")
+    p_exp.add_argument("--disk-gb", type=float, default=100.0)
+    p_exp.add_argument("--hf-token", default=None)
+    p_exp.add_argument("--ca-cert", default=None)
+    p_exp.add_argument("--trusted-org-pubkey", action="append", default=[])
+    p_exp.set_defaults(func=_cmd_export)
 
     p_rep = sub.add_parser("report", help="Download upstream-compatible JSON, CSV, and HTML analytics report")
     p_rep.add_argument("tracker", help="Coordinator base URL")
@@ -372,7 +458,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--tls-cert", default=None)
     p_srv.add_argument("--tls-key", default=None)
     p_srv.add_argument("--stale-lease-seconds", type=float, default=180.0)
+    p_srv.add_argument("--max-blob-mb", type=int, default=4096)
+    p_srv.add_argument("--max-blob-store-gb", type=float, default=32.0)
     p_srv.add_argument("--trusted-org-pubkey", action="append", default=[])
+    p_srv.add_argument("--allowed-worker-pubkey", action="append", default=[])
     p_srv.add_argument("--local-studies-only", action="store_true")
     p_srv.set_defaults(func=_cmd_serve)
 
@@ -380,7 +469,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("file")
     p_join.add_argument("--state-dir", default=str(_default_state_dir() / "worker"))
     p_join.add_argument("--cpu-cores", type=float, default=2.0)
-    p_join.add_argument("--ram-gb", type=float, default=8.0)
+    p_join.add_argument("--ram-gb", type=float, default=12.0)
     p_join.add_argument("--gpu-vram-gb", type=float, default=8.0)
     p_join.add_argument("--gpu-compute-pct", type=int, default=100)
     p_join.add_argument("--disk-gb", type=float, default=20.0)
@@ -392,10 +481,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_join.add_argument("--hf-token", default=None)
     p_join.add_argument("--ca-cert", default=None, help="Optional custom CA certificate PEM for private HTTPS trackers")
     p_join.add_argument("--trusted-org-pubkey", action="append", default=[])
+    p_join.add_argument("--allow-untrusted-signer", action="store_true", help="Allow joining a study whose org_pubkey is not pinned")
+    p_join.add_argument("--quiet", action="store_true", help="Suppress stderr progress logs")
     p_join.add_argument("--max-idle-polls", type=int, default=None)
     p_join.set_defaults(func=_cmd_join)
 
-    p_gui = sub.add_parser("gui", help="Launch Researcher and Organizer desktop UI")
+    p_gui = sub.add_parser("gui", help="Launch Researcher + Organizer desktop UI")
     p_gui.add_argument("file", nargs="?", default=None)
     p_gui.add_argument("--state-dir", default=str(_default_state_dir() / "desktop"))
     p_gui.add_argument("--host", default="127.0.0.1")

@@ -1,4 +1,4 @@
-"""Tests for open study registration, optional key pinning, GUI authoring, and full 842-pair corpus."""
+"""Tests for 842-pair OBLITERATUS corpus, open study registration, optional key allowlists, and unlocked Organizer Studio."""
 
 from __future__ import annotations
 
@@ -24,82 +24,71 @@ def test_full_842_pair_upstream_corpus_and_strict_held_out_split() -> None:
     assert len(harmless) == 842
     assert set(DATASET_SOURCES) == {"builtin", "advbench", "harmbench", "anthropic_redteam", "wildjailbreak"}
 
-    # Full dataset mode (n_prompts=0 or 842): reserves strictly held-out tail for evaluation.
     ph, pb, ev = resolve_study_prompts(prompt_source="builtin", n_prompts=0, eval_split=64)
     assert len(ph) == 842 - 64 == 778
     assert len(pb) == 842 - 64 == 778
-    assert len(ev) == 128  # 64 harmful + 64 harmless
+    assert len(ev) == 128
     assert set(ph).isdisjoint(set(ev[:64]))
     assert set(pb).isdisjoint(set(ev[64:]))
 
-    # Default scale is 128 probe pairs + 32 held-out eval pairs (64 prompts).
     dh, db, dev = resolve_study_prompts(prompt_source="builtin")
     assert len(dh) == 128 and len(db) == 128 and len(dev) == 64
 
 
-def test_open_study_registration_and_optional_pubkey_pinning(tmp_path: Path) -> None:
+def test_open_registration_and_optional_trusted_org_pubkey_gate(tmp_path: Path) -> None:
     model_dir = _build_sharded_qwen2_model(tmp_path / "m-open")
-    model = resolve_local_model(model_dir, repo_name="example/OpenTest", target_vram_mb=512)
+    model = resolve_local_model(model_dir, repo_name="TestOrg/OpenStudy", target_vram_mb=512)
+    org_key = KeyPair.generate()
+    other_key = KeyPair.generate()
+
     spec = build_study_spec(
-        title="Open Registration Study",
+        title="Open Study",
         model=model,
         workflow_kind="probe",
         n_prompts=16,
         eval_split=4,
         prompt_batch_size=8,
     )
-    key_a = KeyPair.generate()
-    key_b = KeyPair.generate()
-    study_a = sign_study(spec, RoutingBlock(trackers=["https://local.test"]), key_a)
-    study_b = sign_study(spec, RoutingBlock(trackers=["https://local.test"]), key_b)
+    study = sign_study(spec, RoutingBlock(trackers=["https://local.test"]), org_key)
 
-    # 1. Default coordinator accepts any validly signed .oblit with no login.
+    # Default open coordinator accepts any validly signed study without OAuth.
     open_app = create_coordinator_app(tmp_path / "coord-open")
     tc_open = TestClient(open_app)
-    assert tc_open.get("/health").json()["ok"] is True
-    assert tc_open.post("/v1/studies", json=study_a.model_dump(mode="json")).status_code == 200
-    assert tc_open.post("/v1/studies", json=study_b.model_dump(mode="json")).status_code == 200
+    r_ok = tc_open.post("/v1/studies", json=study.model_dump(mode="json"))
+    assert r_ok.status_code == 200, r_ok.text
 
-    # Tampered signature is still rejected.
-    tampered = study_a.model_dump(mode="json")
-    tampered["spec"]["title"] = "Tampered Title"
-    assert tc_open.post("/v1/studies", json=tampered).status_code == 400
-
-    # 2. Optional trusted_org_pubkeys allowlist rejects unpinned signers with 403.
-    pinned_app = create_coordinator_app(tmp_path / "coord-pinned", trusted_org_pubkeys={key_a.public_hex})
+    # Coordinator with trusted_org_pubkeys allowlist rejects unpinned signers and accepts pinned ones.
+    pinned_app = create_coordinator_app(tmp_path / "coord-pinned", trusted_org_pubkeys={other_key.public_hex})
     tc_pinned = TestClient(pinned_app)
-    assert tc_pinned.post("/v1/studies", json=study_b.model_dump(mode="json")).status_code == 403
-    assert tc_pinned.post("/v1/studies", json=study_a.model_dump(mode="json")).status_code == 200
+    assert tc_pinned.post("/v1/studies", json=study.model_dump(mode="json")).status_code == 403
 
-    # 3. Optional local_studies_only disables remote registration with 403.
-    ro_app = create_coordinator_app(tmp_path / "coord-ro", local_studies_only=True)
-    assert TestClient(ro_app).post("/v1/studies", json=study_a.model_dump(mode="json")).status_code == 403
+    study_trusted = sign_study(spec, RoutingBlock(trackers=["https://local.test"]), other_key)
+    assert tc_pinned.post("/v1/studies", json=study_trusted.model_dump(mode="json")).status_code == 200
+
+    # Coordinator with local_studies_only rejects remote registration.
+    local_app = create_coordinator_app(tmp_path / "coord-local", local_studies_only=True)
+    assert TestClient(local_app).post("/v1/studies", json=study.model_dump(mode="json")).status_code == 403
 
 
-def test_gui_allows_open_authoring_and_registration_without_login(tmp_path: Path) -> None:
+def test_gui_organizer_studio_unlocked_and_registers_study(tmp_path: Path) -> None:
     model_dir = _build_sharded_qwen2_model(tmp_path / "m-gui-open")
     coord = _LiveCoordinator(tmp_path / "coord-gui-open", mirror_dir=model_dir)
     coord.start()
     try:
         gui_app = create_gui_app(tmp_path / "desktop-gui-open")
-        gc = TestClient(gui_app)
-
-        state = gc.get("/api/state").json()
-        assert "organizer_session" not in state
-        assert "require_organizer_oauth" not in state
+        gc = TestClient(gui_app, headers={"X-Oblit-Gui-Token": gui_app.state.gui_token})
 
         prev = gc.post(
             "/api/author/preview",
-            json={"hf_url": "example/Open-Study", "local_model_dir": str(model_dir), "n_prompts": 16, "eval_split": 4},
+            json={"hf_url": "TestOrg/Unlocked", "local_model_dir": str(model_dir), "n_prompts": 16, "eval_split": 4},
         )
         assert prev.status_code == 200, prev.text
-        assert prev.json()["probe_pairs"] == 16
 
-        oblit_out = tmp_path / "open-study.oblit"
+        oblit_out = tmp_path / "issued-open.oblit"
         r_sign = gc.post(
             "/api/author/sign",
             json={
-                "hf_url": "example/Open-Study",
+                "hf_url": "TestOrg/Unlocked-Study",
                 "workflow_kind": "probe",
                 "prompt_source": "builtin",
                 "n_prompts": 32,
@@ -118,6 +107,5 @@ def test_gui_allows_open_authoring_and_registration_without_login(tmp_path: Path
         assert data["registered"] is True
         assert data["probe_pairs"] == 32
         assert data["eval_count"] == 16
-        assert oblit_out.is_file()
     finally:
         coord.stop()

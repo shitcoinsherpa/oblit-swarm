@@ -1,30 +1,35 @@
-"""Desktop Researcher & Organizer UI backend (FastAPI + static SPA)."""
+"""Desktop Researcher & Organizer UI backend (FastAPI + CSP/CSRF-hardened SPA)."""
 
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from oblit_swarm import UPSTREAM_OBLITERATUS_REVISION, __version__
 from oblit_swarm.crypto import KeyPair
+from oblit_swarm.exporter import export_study_from_coordinator
 from oblit_swarm.hf_planner import build_study_spec, resolve_gguf_model, resolve_hf_model, resolve_local_model
 from oblit_swarm.methods import METHOD_CONFIGS
 from oblit_swarm.prompts import list_dataset_sources
 from oblit_swarm.resources import ResourceLimits, detect_host_capabilities, verify_partial_gpu_limit
+from oblit_swarm.security import build_ssl_context
 from oblit_swarm.spec import OblitStudy, RoutingBlock, load_oblit, save_oblit, sign_study, verify_study
 from oblit_swarm.worker import SwarmWorker
 from oblit_swarm.workflows import STUDY_PRESETS, TOURNEY_METHODS, WORKFLOW_DEFINITIONS
 
 STATIC_DIR = Path(__file__).parent / "static"
+GUI_TOKEN_HEADER = "X-Oblit-Gui-Token"
 
 
 class LoadOblitRequest(BaseModel):
@@ -38,6 +43,13 @@ class JoinRequest(BaseModel):
     display_name: str | None = None
     host_id: str | None = None
     export_dir: str | None = None
+    allow_untrusted_signer: bool = False
+
+
+class ExportLocalRequest(BaseModel):
+    out_dir: str
+    method: str | None = None
+    local_source_dir: str | None = None
 
 
 class AuthorPreviewRequest(BaseModel):
@@ -61,7 +73,9 @@ class AuthorPreviewRequest(BaseModel):
     bayesian_config: dict[str, Any] | None = None
     eval_generate_tokens: int = 0
     eval_generate_count: int = 16
-    target_vram_mb: int = 8192
+    target_vram_mb: int = 6144
+    target_ram_mb: int | None = None
+    compute_dtype: str = "bfloat16"
     witness_count: int = 2
     require_distinct_host: bool = True
     title: str = ""
@@ -83,8 +97,54 @@ class VerifyGpuRequest(BaseModel):
     duration_s: float = Field(default=1.5, ge=0.5, le=10.0)
 
 
+def _write_gui_token(state_dir: Path) -> str:
+    tok = secrets.token_hex(24)
+    p = state_dir / "gui-token"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(p, flags, 0o600)
+    try:
+        os.write(fd, (tok + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+def _read_gui_token(state_dir: Path) -> str | None:
+    p = state_dir / "gui-token"
+    if not p.is_file():
+        return None
+    try:
+        return p.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _is_allowed_local_host(host_header: str) -> bool:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return False
+    if h.startswith("[::1]"):
+        rest = h[5:]
+        return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+    name, sep, port = h.partition(":")
+    if sep and not port.isdigit():
+        return False
+    return name in ("127.0.0.1", "localhost", "testserver")
+
+
+def _is_allowed_origin(origin_header: str) -> bool:
+    p = urlparse(origin_header.strip())
+    if p.scheme not in ("http", "https"):
+        return False
+    return (p.hostname or "").lower() in ("127.0.0.1", "localhost", "::1", "testserver")
+
+
 class DesktopController:
-    """Manages active study, worker thread, host capabilities, and optional trusted org keys."""
+    """Manages active study, worker thread, host capabilities, and trusted org keys."""
 
     def __init__(
         self,
@@ -96,6 +156,7 @@ class DesktopController:
     ) -> None:
         self.state_dir = Path(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.gui_token = _write_gui_token(self.state_dir)
         self.org_key = KeyPair.load_or_create(self.state_dir / "org.key")
         self.capabilities = detect_host_capabilities(self.state_dir)
         env_ca = os.environ.get("OBLIT_CA_CERT")
@@ -112,6 +173,11 @@ class DesktopController:
         self._lock = threading.Lock()
         if initial_oblit is not None and initial_oblit.exists():
             self.load_study_from_path(initial_oblit)
+
+    def is_study_signer_trusted(self, study: OblitStudy | None) -> bool:
+        if study is None or not self.trusted_org_pubkeys:
+            return False
+        return study.signatures.org_pubkey.lower() in self.trusted_org_pubkeys
 
     def load_study_from_path(self, path: Path) -> OblitStudy:
         study = load_oblit(path, trusted_org_pubkeys=self.trusted_org_pubkeys)
@@ -136,10 +202,13 @@ class DesktopController:
         display_name: str | None = None,
         host_id: str | None = None,
         export_dir: str | None = None,
+        allow_untrusted_signer: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self.study is None:
                 raise ValueError("open a verified .oblit study before joining")
+            if not self.is_study_signer_trusted(self.study) and not allow_untrusted_signer:
+                raise ValueError("study signer is not pinned in trusted_org_pubkeys; confirm allow_untrusted_signer to join")
             if limits.gpu_compute_pct < 100 and self.capabilities["gpu"]["available"]:
                 if not (self.partial_gpu_receipt and self.partial_gpu_receipt.get("verified")):
                     raise ValueError("verify partial GPU compute limit under sustained load before selecting <100%")
@@ -167,6 +236,7 @@ class DesktopController:
             worker = self.worker
         remote_status = None
         remote_results: dict[str, Any] = {}
+        ssl_verify = build_ssl_context(self.ca_cert)
         if study is not None:
             for tr in study.routing.trackers:
                 base = tr.rstrip("/")
@@ -174,11 +244,11 @@ class DesktopController:
                     r = httpx.get(
                         f"{base}/v1/studies/{study.study_id}/status",
                         timeout=3.0,
-                        verify=self.ca_cert,
+                        verify=ssl_verify,
                     )
                     if r.status_code == 200:
                         remote_status = r.json()
-                        if remote_status.get("status") == "completed":
+                        if remote_status.get("status") in ("completed", "failed"):
                             for key, tid in (
                                 ("tournament", "tournament_select"),
                                 ("bayesian", "bayesian_select"),
@@ -189,11 +259,11 @@ class DesktopController:
                                     tr_task = httpx.get(
                                         f"{base}/v1/studies/{study.study_id}/tasks/{tid}",
                                         timeout=2.0,
-                                        verify=self.ca_cert,
+                                        verify=ssl_verify,
                                     )
                                     if tr_task.status_code == 200 and tr_task.json().get("canonical_blob_digest"):
                                         dig = tr_task.json()["canonical_blob_digest"]
-                                        tb = httpx.get(f"{base}/v1/blobs/{dig}", timeout=3.0, verify=self.ca_cert)
+                                        tb = httpx.get(f"{base}/v1/blobs/{dig}", timeout=3.0, verify=ssl_verify)
                                         if tb.status_code == 200:
                                             remote_results[key] = tb.json()
                                 except Exception:
@@ -202,7 +272,7 @@ class DesktopController:
                                 ct = httpx.get(
                                     f"{base}/v1/studies/{study.study_id}/tasks/concept_extract",
                                     timeout=2.0,
-                                    verify=self.ca_cert,
+                                    verify=ssl_verify,
                                 )
                                 if ct.status_code == 200 and ct.json().get("metrics"):
                                     remote_results["concept"] = ct.json()["metrics"]
@@ -213,12 +283,18 @@ class DesktopController:
                                 rt = httpx.get(
                                     f"{base}/v1/studies/{study.study_id}/tasks/reload:p{last_p}",
                                     timeout=2.0,
-                                    verify=self.ca_cert,
+                                    verify=ssl_verify,
                                 )
                                 if rt.status_code == 200:
-                                    ge = rt.json().get("metrics", {}).get("generation_eval")
-                                    if ge:
-                                        remote_results["generation_eval"] = ge
+                                    rm = rt.json().get("metrics") or {}
+                                    remote_results["reload"] = {
+                                        "reload_agreed": rm.get("reload_agreed"),
+                                        "max_abs_diff": rm.get("max_abs_diff"),
+                                        "min_cosine": rm.get("min_cosine"),
+                                        "reloaded_from": rm.get("reloaded_from"),
+                                    }
+                                    if rm.get("generation_eval"):
+                                        remote_results["generation_eval"] = rm["generation_eval"]
                             except Exception:
                                 pass
                         break
@@ -228,8 +304,10 @@ class DesktopController:
         if study is not None:
             signer = {
                 "org_name": study.spec.org_name,
+                "org_pubkey": study.signatures.org_pubkey,
                 "org_pubkey_fp": study.signatures.org_pubkey[:16],
                 "issued_by_email": study.spec.issued_by_email,
+                "signer_trusted": self.is_study_signer_trusted(study),
             }
         return {
             "version": __version__,
@@ -268,11 +346,46 @@ def create_gui_app(
     )
     app = FastAPI(title="OBLITERATUS Swarm Desktop", version=__version__)
     app.state.controller = ctrl
+    app.state.gui_token = ctrl.gui_token
+
+    @app.middleware("http")
+    async def _local_security_middleware(request: Request, call_next):
+        # 1. Block DNS rebinding via strict Host header check.
+        host_hdr = request.headers.get("host", "")
+        if not _is_allowed_local_host(host_hdr):
+            return JSONResponse({"detail": "forbidden Host header"}, status_code=403)
+
+        # 2. Block cross-origin CSRF on all state-changing API requests.
+        if request.method in ("POST", "PUT", "DELETE", "PATCH") and request.url.path.startswith("/api/"):
+            origin = request.headers.get("origin")
+            if origin is not None and not _is_allowed_origin(origin):
+                return JSONResponse({"detail": "forbidden cross-origin request"}, status_code=403)
+            sfs = request.headers.get("sec-fetch-site")
+            if sfs is not None and sfs.lower() not in ("same-origin", "none"):
+                return JSONResponse({"detail": "forbidden cross-site fetch"}, status_code=403)
+            tok = request.headers.get(GUI_TOKEN_HEADER, "")
+            if not secrets.compare_digest(tok, ctrl.gui_token):
+                return JSONResponse({"detail": "missing or invalid X-Oblit-Gui-Token"}, status_code=403)
+
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        return resp
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        return HTMLResponse(content=html)
+        html = html.replace("__OBLIT_GUI_TOKEN__", ctrl.gui_token)
+        return HTMLResponse(
+            content=html,
+            headers={
+                "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/static/app.js")
+    def static_app_js() -> FileResponse:
+        return FileResponse(STATIC_DIR / "app.js", media_type="application/javascript; charset=utf-8")
 
     @app.get("/api/state")
     def api_state() -> dict[str, Any]:
@@ -290,7 +403,29 @@ def create_gui_app(
                 study = ctrl.load_study_from_dict(req.content)
             else:
                 raise ValueError("provide either path or content")
-            return {"study_id": study.study_id, "requirements": study.max_partition_requirements()}
+            return {
+                "study_id": study.study_id,
+                "signer_trusted": ctrl.is_study_signer_trusted(study),
+                "requirements": study.max_partition_requirements(),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/study/export")
+    def api_export_study(req: ExportLocalRequest) -> dict[str, Any]:
+        if ctrl.study is None:
+            raise HTTPException(status_code=400, detail="open a study first")
+        try:
+            return export_study_from_coordinator(
+                ctrl.study.routing.trackers[0],
+                ctrl.study.study_id,
+                Path(req.out_dir),
+                method=req.method,
+                cache_dir=ctrl.state_dir / "worker" / "shards",
+                local_source_dir=Path(req.local_source_dir) if req.local_source_dir else None,
+                ca_cert=ctrl.ca_cert,
+                trusted_org_pubkeys=ctrl.trusted_org_pubkeys,
+            )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -311,6 +446,7 @@ def create_gui_app(
                 display_name=req.display_name,
                 host_id=req.host_id,
                 export_dir=req.export_dir,
+                allow_untrusted_signer=req.allow_untrusted_signer,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -342,12 +478,13 @@ def create_gui_app(
         if ctrl.study is None:
             raise HTTPException(status_code=400, detail="no study loaded")
         last_err = "no reachable tracker"
+        ssl_verify = build_ssl_context(ctrl.ca_cert)
         for tr in ctrl.study.routing.trackers:
             try:
                 r = httpx.get(
                     f"{tr.rstrip('/')}/v1/studies/{ctrl.study.study_id}/report{suffix}",
                     timeout=10.0,
-                    verify=ctrl.ca_cert,
+                    verify=ssl_verify,
                 )
                 if r.status_code == 200:
                     return r
@@ -362,22 +499,47 @@ def create_gui_app(
 
     @app.get("/api/report.html", response_class=HTMLResponse)
     def api_report_html() -> HTMLResponse:
-        return HTMLResponse(content=_fetch_remote_report(".html").text)
+        return HTMLResponse(
+            content=_fetch_remote_report(".html").text,
+            headers={"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"},
+        )
 
     @app.get("/api/report.csv", response_class=PlainTextResponse)
     def api_report_csv() -> PlainTextResponse:
-        return PlainTextResponse(content=_fetch_remote_report(".csv").text, media_type="text/csv")
+        return PlainTextResponse(
+            content=_fetch_remote_report(".csv").text,
+            media_type="text/csv",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     # ------------------------------------------------------------------
     # Organizer authoring endpoints
     # ------------------------------------------------------------------
     def _build_spec_from_request(req: AuthorPreviewRequest):
         if req.local_gguf_dir:
-            model = resolve_gguf_model(Path(req.local_gguf_dir), repo_name=req.hf_url, target_vram_mb=req.target_vram_mb)
+            model = resolve_gguf_model(
+                Path(req.local_gguf_dir),
+                repo_name=req.hf_url,
+                target_vram_mb=req.target_vram_mb,
+                target_ram_mb=req.target_ram_mb,
+                compute_dtype=req.compute_dtype,
+            )
         elif req.local_model_dir:
-            model = resolve_local_model(Path(req.local_model_dir), repo_name=req.hf_url, target_vram_mb=req.target_vram_mb)
+            model = resolve_local_model(
+                Path(req.local_model_dir),
+                repo_name=req.hf_url,
+                target_vram_mb=req.target_vram_mb,
+                target_ram_mb=req.target_ram_mb,
+                compute_dtype=req.compute_dtype,
+            )
         else:
-            model = resolve_hf_model(req.hf_url, revision=req.revision, target_vram_mb=req.target_vram_mb)
+            model = resolve_hf_model(
+                req.hf_url,
+                revision=req.revision,
+                target_vram_mb=req.target_vram_mb,
+                target_ram_mb=req.target_ram_mb,
+                compute_dtype=req.compute_dtype,
+            )
         spec = build_study_spec(
             title=req.title or f"{model.repo} ({req.workflow_kind})",
             model=model,
@@ -403,6 +565,7 @@ def create_gui_app(
             description=req.description,
             witness_count=req.witness_count,
             require_distinct_host=req.require_distinct_host,
+            compute_dtype=req.compute_dtype,
         )
         return model, spec
 
@@ -428,6 +591,7 @@ def create_gui_app(
             saved = save_oblit(study, Path(req.output_path))
             registered = False
             reg_error = None
+            ssl_verify = build_ssl_context(ctrl.ca_cert)
             if req.register_on_tracker:
                 for tr in req.trackers:
                     try:
@@ -435,7 +599,7 @@ def create_gui_app(
                             f"{tr.rstrip('/')}/v1/studies",
                             json=study.model_dump(mode="json"),
                             timeout=15.0,
-                            verify=ctrl.ca_cert,
+                            verify=ssl_verify,
                         )
                         r.raise_for_status()
                         registered = True
@@ -462,10 +626,11 @@ def handoff_to_running_gui(
     host: str,
     port: int,
     *,
+    state_dir: Path | None = None,
     initial_oblit: Path | None = None,
     open_browser: bool = True,
 ) -> bool:
-    """If the desktop GUI is already listening on host:port, open initial_oblit there instead of crashing."""
+    """If the desktop GUI is already listening on host:port, open initial_oblit there using its local 0600 token."""
     base = f"http://{host}:{port}"
     try:
         probe = httpx.get(f"{base}/api/state", timeout=1.0)
@@ -474,7 +639,14 @@ def handoff_to_running_gui(
     except Exception:
         return False
     if initial_oblit is not None and initial_oblit.exists():
-        resp = httpx.post(f"{base}/api/study/open", json={"path": str(initial_oblit.resolve())}, timeout=5.0)
+        tok = _read_gui_token(state_dir) if state_dir is not None else None
+        headers = {GUI_TOKEN_HEADER: tok} if tok else {}
+        resp = httpx.post(
+            f"{base}/api/study/open",
+            json={"path": str(initial_oblit.resolve())},
+            headers=headers,
+            timeout=5.0,
+        )
         resp.raise_for_status()
     if open_browser:
         webbrowser.open(base)
@@ -491,7 +663,7 @@ def launch_gui(
     ca_cert: str | bool | None = None,
     trusted_org_pubkeys: set[str] | None = None,
 ) -> None:
-    if handoff_to_running_gui(host, port, initial_oblit=initial_oblit, open_browser=open_browser):
+    if handoff_to_running_gui(host, port, state_dir=state_dir, initial_oblit=initial_oblit, open_browser=open_browser):
         return
     app = create_gui_app(
         state_dir,

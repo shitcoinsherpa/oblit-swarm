@@ -4,25 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oblit-swarm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Distributed partitioned LLM research and OBLITERATUS swarm"
 readme = "README.md"
+license = "AGPL-3.0-or-later"
 requires-python = ">=3.11"
 dependencies = [
+    "certifi>=2024.0.0",
     "cryptography>=43.0.0",
-    "fastapi>=0.115.0",
-    "httpx>=0.27.0",
-    "pydantic>=2.8.0",
-    "safetensors>=0.4.5",
-    "uvicorn>=0.30.0",
+    "fastapi>=0.115.0,<1.0.0",
+    "httpx>=0.27.0,<1.0.0",
+    "pydantic>=2.8.0,<3.0.0",
+    "safetensors>=0.4.5,<1.0.0",
+    "uvicorn>=0.30.0,<1.0.0",
 ]
 
 [project.optional-dependencies]
 compute = [
-    "accelerate>=0.34.0",
-    "numpy>=1.26.0",
+    "accelerate>=1.0.0,<2.0.0",
+    "numpy>=1.26.0,<3.0.0",
     "torch>=2.4.0",
-    "transformers>=4.46.0",
+    "transformers>=5.15.0,<6.0.0",
 ]
 dev = [
     "pytest>=8.0.0",

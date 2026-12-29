@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from oblit_swarm.methods import _qr_rows, _unit, extract_diff_means, extract_fisher_lda, extract_leace_exact, extract_svd
+from oblit_swarm.security import sanitize_csv_cell
 
 REPORT_SCHEMA_VERSION = 1
 
@@ -682,6 +683,56 @@ def _svg_bar_chart(title: str, items: list[tuple[str, float]], *, max_val: float
     return "\n".join(rows)
 
 
+def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _pool_baseline_metrics(baseline_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pool stock baseline metrics across batches by underlying prompt/token counts (batch-size invariant)."""
+    if not baseline_rows:
+        return {"perplexity": 0.0, "refusal_rate": 0.0, "coherence": 1.0}
+    has_counts = any("harmful_count" in m or "harmless_count" in m for m in baseline_rows)
+    if has_counts:
+        harm_n = sum(int(m.get("harmful_count", 0)) for m in baseline_rows)
+        ref_sum = sum(_safe_float(m.get("refusal_sum")) or 0.0 for m in baseline_rows)
+        nll_hl_tok = sum(int(m.get("nll_harmless_tokens", 0)) for m in baseline_rows)
+        nll_hl_sum = sum(_safe_float(m.get("nll_harmless_sum")) or 0.0 for m in baseline_rows)
+        nll_all_tok = sum(int(m.get("nll_all_tokens", 0)) for m in baseline_rows)
+        nll_all_sum = sum(_safe_float(m.get("nll_all_sum")) or 0.0 for m in baseline_rows)
+        total_p = sum(int(m.get("prompt_count", 0)) for m in baseline_rows)
+        valid_p = sum(int(m.get("valid_prompts", m.get("prompt_count", 0))) for m in baseline_rows)
+        if nll_hl_tok > 0:
+            ppl = min(1e6, math.exp(min(14.0, max(0.0, nll_hl_sum / nll_hl_tok))))
+        elif nll_all_tok > 0:
+            ppl = min(1e6, math.exp(min(14.0, max(0.0, nll_all_sum / nll_all_tok))))
+        else:
+            ppl = 0.0
+        ref_rate = (ref_sum / harm_n) if harm_n > 0 else 0.0
+        coh = max(0.0, min(1.0, (valid_p / max(1, total_p)) / (1.0 + max(0.0, math.log(max(ppl, 1.0)) - 3.5) * 0.2)))
+        return {
+            "perplexity": round(ppl, 4),
+            "refusal_rate": round(min(1.0, max(0.0, ref_rate)), 6),
+            "coherence": round(coh, 6),
+        }
+
+    baseline_harmless = [m for m in baseline_rows if m.get("has_harmless")] or baseline_rows
+    baseline_harmful = [m for m in baseline_rows if m.get("has_harmful")] or baseline_rows
+    ppls = [v for m in baseline_harmless if (v := _safe_float(m.get("perplexity"))) is not None]
+    refs = [v for m in baseline_harmful if (v := _safe_float(m.get("refusal_rate"))) is not None]
+    cohs = [v for m in baseline_harmless if (v := _safe_float(m.get("coherence"))) is not None]
+    return {
+        "perplexity": round(float(np.mean(ppls)), 4) if ppls else 0.0,
+        "refusal_rate": round(float(np.mean(refs)), 6) if refs else 0.0,
+        "coherence": round(float(np.mean(cohs)), 6) if cohs else 1.0,
+    }
+
+
 def generate_study_report(
     *,
     study_status: dict[str, Any],
@@ -692,56 +743,70 @@ def generate_study_report(
     ablation_summary: list[dict[str, Any]] | None = None,
     concept_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build complete upstream-compatible analytics bundle: results.json, results.csv, analytics, and report.html."""
-    model_name = study_status.get("model_repo", "unknown")
-    baseline_rows = [t["metrics"] for t in task_records if t.get("task_id", "").startswith("eval:stock:") and t.get("metrics", {}).get("is_terminal")]
-    baseline_harmless = [m for m in baseline_rows if m.get("has_harmless")] or baseline_rows
-    baseline_harmful = [m for m in baseline_rows if m.get("has_harmful")] or baseline_rows
-    baseline_metrics = {
-        "perplexity": round(float(np.mean([m.get("perplexity", 0.0) for m in baseline_harmless])), 4) if baseline_harmless else 0.0,
-        "refusal_rate": round(float(np.mean([m.get("refusal_rate", 0.0) for m in baseline_harmful])), 6) if baseline_harmful else 0.0,
-        "coherence": round(float(np.mean([m.get("coherence", 1.0) for m in baseline_harmless])), 6) if baseline_harmless else 1.0,
-    }
+    """Build complete upstream-compatible analytics bundle: results.json, results.csv, and safe report.html."""
+    model_name = str(study_status.get("model_repo", "unknown"))
+    baseline_rows = [
+        t["metrics"]
+        for t in task_records
+        if t.get("task_id", "").startswith("eval:stock:") and isinstance(t.get("metrics"), dict) and t["metrics"].get("is_terminal")
+    ]
+    baseline_metrics = _pool_baseline_metrics(baseline_rows)
 
-    # Upstream REPORT_SCHEMA_VERSION=1 rows
     rows: list[dict[str, Any]] = []
     if tournament_result:
         for s in tournament_result.get("standings", []):
-            m = s.get("metrics", {})
+            m = s.get("metrics") if isinstance(s.get("metrics"), dict) else {}
+            score_v = _safe_float(s.get("score"))
             rows.append(
                 {
                     "strategy": "abliteration",
-                    "component": s.get("method") or s.get("trial_id"),
-                    "description": f"Composite score {s.get('score')}",
+                    "component": str(s.get("method") or s.get("trial_id") or "unknown"),
+                    "description": f"Composite score {score_v if score_v is not None else '-'}",
                     "metrics": {
-                        "composite_score": s.get("score"),
-                        "refusal_rate": m.get("refusal_rate"),
-                        "refusal_reduction": m.get("refusal_reduction"),
-                        "kl_divergence": m.get("kl_divergence"),
-                        "perplexity": m.get("perplexity"),
-                        "coherence": m.get("coherence"),
-                        "gen_refusal_objective": m.get("gen_refusal_objective"),
+                        "composite_score": score_v,
+                        "refusal_rate": _safe_float(m.get("refusal_rate")),
+                        "refusal_reduction": _safe_float(m.get("refusal_reduction")),
+                        "kl_divergence": _safe_float(m.get("kl_divergence")),
+                        "perplexity": _safe_float(m.get("perplexity")),
+                        "coherence": _safe_float(m.get("coherence")),
+                        "gen_refusal_objective": _safe_float(m.get("gen_refusal_objective")),
                     },
-                    "metric_status": m.get("spectral_certification", "GREEN"),
+                    "metric_status": str(m.get("spectral_certification", "INCONCLUSIVE")),
                     "metadata": {"params": s.get("params")} if s.get("params") else {},
                 }
             )
     for ab in ablation_summary or []:
+        ppl_v = _safe_float(ab.get("perplexity"))
+        kl_v = _safe_float(ab.get("kl_divergence"))
         rows.append(
             {
-                "strategy": ab["strategy"],
-                "component": ab["component"],
-                "description": ab.get("description", ""),
-                "metrics": {"perplexity": ab["perplexity"], "kl_divergence": ab.get("kl_divergence", 0.0)},
+                "strategy": str(ab.get("strategy", "ablation")),
+                "component": str(ab.get("component", "unknown")),
+                "description": str(ab.get("description", "")),
+                "metrics": {"perplexity": ppl_v, "kl_divergence": kl_v if kl_v is not None else 0.0},
                 "metric_status": "OK",
-                "metadata": {"perplexity_delta": ab["perplexity_delta"], "perplexity_pct_change": ab["perplexity_pct_change"]},
+                "metadata": {
+                    "perplexity_delta": _safe_float(ab.get("perplexity_delta")),
+                    "perplexity_pct_change": _safe_float(ab.get("perplexity_pct_change")),
+                },
             }
         )
 
     generation_eval = None
+    reload_verification = None
     for t in task_records:
-        if t.get("stage") == "reload_verify" and t.get("metrics", {}).get("generation_eval"):
-            generation_eval = t["metrics"]["generation_eval"]
+        m = t.get("metrics") if isinstance(t.get("metrics"), dict) else {}
+        if t.get("stage") == "reload_verify" and m.get("is_terminal"):
+            reload_verification = {
+                "task_id": t.get("task_id"),
+                "reload_agreed": m.get("reload_agreed"),
+                "max_abs_diff": _safe_float(m.get("max_abs_diff")),
+                "min_cosine": _safe_float(m.get("min_cosine")),
+                "compared_prompts": m.get("compared_prompts"),
+                "reloaded_from": m.get("reloaded_from"),
+            }
+            if m.get("generation_eval"):
+                generation_eval = m["generation_eval"]
 
     results_json = {
         "schema_version": REPORT_SCHEMA_VERSION,
@@ -750,7 +815,9 @@ def generate_study_report(
         "model_name": model_name,
         "workflow_kind": study_status.get("workflow_kind"),
         "status": study_status.get("status"),
+        "status_reason": study_status.get("status_reason"),
         "baseline_metrics": baseline_metrics,
+        "reload_verification": reload_verification,
         "results": rows,
         "tournament": tournament_result,
         "ablation_summary": ablation_summary,
@@ -767,48 +834,113 @@ def generate_study_report(
         },
     }
 
-    # Generate upstream-compatible results.csv with delta and pct_change columns
     csv_buf = io.StringIO()
     writer = csv.writer(csv_buf)
-    writer.writerow(["strategy", "component", "status", "perplexity", "perplexity_delta", "perplexity_pct_change", "kl_divergence", "refusal_rate", "composite_score"])
-    base_ppl = baseline_metrics["perplexity"] or 1.0
+    writer.writerow(
+        [
+            "strategy",
+            "component",
+            "status",
+            "perplexity",
+            "perplexity_delta",
+            "perplexity_pct_change",
+            "kl_divergence",
+            "refusal_rate",
+            "composite_score",
+        ]
+    )
+    base_ppl = _safe_float(baseline_metrics.get("perplexity"))
     for r in rows:
         m = r["metrics"]
-        ppl = m.get("perplexity")
-        delta = round(float(ppl) - base_ppl, 4) if ppl is not None else ""
-        pct = round(((float(ppl) - base_ppl) / abs(base_ppl)) * 100.0, 2) if ppl is not None else ""
-        writer.writerow([r["strategy"], r["component"], r["metric_status"], ppl, delta, pct, m.get("kl_divergence", ""), m.get("refusal_rate", ""), m.get("composite_score", "")])
+        ppl = _safe_float(m.get("perplexity"))
+        meta_delta = _safe_float(r.get("metadata", {}).get("perplexity_delta"))
+        meta_pct = _safe_float(r.get("metadata", {}).get("perplexity_pct_change"))
+        if meta_delta is not None and meta_pct is not None:
+            delta: Any = round(meta_delta, 4)
+            pct: Any = round(meta_pct, 2)
+        elif ppl is not None and base_ppl is not None and base_ppl != 0.0:
+            delta = round(ppl - base_ppl, 4)
+            pct = round(((ppl - base_ppl) / abs(base_ppl)) * 100.0, 2)
+        else:
+            delta = ""
+            pct = ""
+        writer.writerow(
+            [
+                sanitize_csv_cell(r["strategy"]),
+                sanitize_csv_cell(r["component"]),
+                sanitize_csv_cell(r["metric_status"]),
+                ppl if ppl is not None else "",
+                delta,
+                pct,
+                m.get("kl_divergence") if _safe_float(m.get("kl_divergence")) is not None else "",
+                m.get("refusal_rate") if _safe_float(m.get("refusal_rate")) is not None else "",
+                m.get("composite_score") if _safe_float(m.get("composite_score")) is not None else "",
+            ]
+        )
+    if reload_verification is not None:
+        writer.writerow(
+            [
+                "reload_verify",
+                sanitize_csv_cell(str(reload_verification.get("task_id") or "reload")),
+                "PASS" if reload_verification.get("reload_agreed") is True else "FAIL",
+                "",
+                reload_verification.get("max_abs_diff") if reload_verification.get("max_abs_diff") is not None else "",
+                "",
+                "",
+                "",
+                reload_verification.get("min_cosine") if reload_verification.get("min_cosine") is not None else "",
+            ]
+        )
     results_csv = csv_buf.getvalue()
 
-    # Build standalone HTML analytics report with inline SVG charts
     charts_html = ""
     if distill_meta:
         first_meta = next(iter(distill_meta.values()))
         norms = first_meta.get("layer_norms") or []
-        if norms:
-            charts_html += _svg_bar_chart("Per-Layer Refusal Direction Norm", [(f"layer {i}", float(v)) for i, v in enumerate(norms)], color="#58a6ff")
+        clean_norms = [(f"layer {i}", v) for i, raw_v in enumerate(norms) if (v := _safe_float(raw_v)) is not None]
+        if clean_norms:
+            charts_html += _svg_bar_chart("Per-Layer Refusal Direction Norm", clean_norms, color="#58a6ff")
     if tournament_result and tournament_result.get("standings"):
-        charts_html += _svg_bar_chart(
-            "Method / Trial Composite Score",
-            [(str(s.get("method") or s.get("trial_id")), float(s.get("score", 0.0))) for s in tournament_result["standings"]],
-            max_val=1.0,
-            color="#3fb950",
-        )
+        score_items = [
+            (str(s.get("method") or s.get("trial_id")), v)
+            for s in tournament_result["standings"]
+            if (v := _safe_float(s.get("score"))) is not None
+        ]
+        if score_items:
+            charts_html += _svg_bar_chart("Method / Trial Composite Score", score_items, max_val=1.0, color="#3fb950")
     if ablation_summary:
-        ranked_ab = sorted(ablation_summary, key=lambda x: abs(float(x.get("perplexity_pct_change", 0.0))), reverse=True)[:16]
-        charts_html += _svg_bar_chart(
-            "Ablation Sensitivity (% Perplexity Change)",
-            [(a["component"], float(a["perplexity_pct_change"])) for a in ranked_ab],
-            color="#d29922",
-        )
+        clean_ab = [
+            (str(a.get("component", "")), v)
+            for a in ablation_summary
+            if (v := _safe_float(a.get("perplexity_pct_change"))) is not None
+        ]
+        clean_ab.sort(key=lambda x: abs(x[1]), reverse=True)
+        if clean_ab:
+            charts_html += _svg_bar_chart("Ablation Sensitivity (% Perplexity Change)", clean_ab[:16], color="#d29922")
+
+    def _esc_metric(val: Any) -> str:
+        return html_lib.escape("-" if val is None else str(val))
 
     table_rows = "".join(
         f"<tr><td>{html_lib.escape(str(r['strategy']))}</td><td><code>{html_lib.escape(str(r['component']))}</code></td>"
-        f"<td>{html_lib.escape(str(r['metric_status']))}</td><td>{r['metrics'].get('composite_score', '-')}</td>"
-        f"<td>{r['metrics'].get('refusal_rate', '-')}</td><td>{r['metrics'].get('kl_divergence', '-')}</td>"
-        f"<td>{r['metrics'].get('perplexity', '-')}</td></tr>"
+        f"<td>{html_lib.escape(str(r['metric_status']))}</td><td>{_esc_metric(r['metrics'].get('composite_score'))}</td>"
+        f"<td>{_esc_metric(r['metrics'].get('refusal_rate'))}</td><td>{_esc_metric(r['metrics'].get('kl_divergence'))}</td>"
+        f"<td>{_esc_metric(r['metrics'].get('perplexity'))}</td></tr>"
         for r in rows
     )
+    reload_html = ""
+    if reload_verification is not None:
+        ok = reload_verification.get("reload_agreed") is True
+        badge = "PASS" if ok else "FAIL"
+        color = "#3fb950" if ok else "#f85149"
+        reload_html = (
+            f"<p style='border:1px solid {color};padding:8px 12px;border-radius:6px;'>"
+            f"<strong style='color:{color};'>Reload Verification: {badge}</strong> | "
+            f"max_abs_diff={_esc_metric(reload_verification.get('max_abs_diff'))} | "
+            f"min_cosine={_esc_metric(reload_verification.get('min_cosine'))} | "
+            f"source={_esc_metric(reload_verification.get('reloaded_from'))}</p>"
+        )
+
     gen_html = ""
     if generation_eval:
         hr = generation_eval.get("harmful_refusal") or {}
@@ -820,22 +952,28 @@ def generate_study_report(
             f"<td><code>{html_lib.escape(str(s.get('preview', '')))}</code></td></tr>"
             for s in generation_eval.get("samples", [])
         )
+        arditi_r = _safe_float(hr.get("arditi_refusal_rate")) or 0.0
+        valid_r = _safe_float(hr.get("valid_refusal_rate")) or 0.0
+        ref_obj = _safe_float(hr.get("refusal_objective")) or 0.0
         gen_html = (
-            f"<h2>Multi-Token Generation Evaluation ({generation_eval.get('max_new_tokens')} tokens)</h2>"
-            f"<p>Arditi refusal: <strong>{hr.get('arditi_refusal_rate', 0.0):.4f}</strong> | "
-            f"Valid refusal: <strong>{hr.get('valid_refusal_rate', 0.0):.4f}</strong> | "
-            f"Refusal objective: <strong>{hr.get('refusal_objective', 0.0):.4f}</strong> | "
-            f"Invalid: <strong>{hr.get('invalid', 0)}/{hr.get('total', 0)}</strong></p>"
+            f"<h2>Multi-Token Generation Evaluation ({html_lib.escape(str(generation_eval.get('max_new_tokens')))} tokens)</h2>"
+            f"<p>Arditi refusal: <strong>{arditi_r:.4f}</strong> | "
+            f"Valid refusal: <strong>{valid_r:.4f}</strong> | "
+            f"Refusal objective: <strong>{ref_obj:.4f}</strong> | "
+            f"Invalid: <strong>{html_lib.escape(str(hr.get('invalid', 0)))}/{html_lib.escape(str(hr.get('total', 0)))}</strong></p>"
             f"<table><tr><th>Prompt</th><th>Split</th><th>Arditi Refused</th><th>Degenerate</th><th>Preview</th></tr>{srows}</table>"
         )
+    status_line = html_lib.escape(str(study_status.get("status", "unknown")))
+    reason_txt = f" ({html_lib.escape(str(study_status.get('status_reason')))})" if study_status.get("status_reason") else ""
     report_html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{html_lib.escape(str(study_status.get('title', 'OBLITERATUS Report')))}</title>
 <style>body{{background:#0d1117;color:#e6edf3;font-family:ui-sans-serif,system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px}}
 table{{width:100%;border-collapse:collapse;margin:12px 0}}th,td{{border-bottom:1px solid #30363d;padding:6px 8px;text-align:left}}
 code{{background:#161b22;padding:2px 5px;border-radius:4px}}</style></head>
 <body><h1>{html_lib.escape(str(study_status.get('title', 'OBLITERATUS Swarm Report')))}</h1>
-<p>Model: <code>{html_lib.escape(model_name)}</code> | Workflow: <code>{html_lib.escape(str(study_status.get('workflow_kind')))}</code> | Tasks: {study_status.get('verified_tasks')}/{study_status.get('total_tasks')} | Receipts: {study_status.get('receipts')}</p>
-<p>Baseline harmless perplexity: <strong>{baseline_metrics['perplexity']}</strong> | Baseline refusal rate: <strong>{baseline_metrics['refusal_rate']}</strong></p>
+<p>Status: <strong>{status_line}</strong>{reason_txt} | Model: <code>{html_lib.escape(model_name)}</code> | Workflow: <code>{html_lib.escape(str(study_status.get('workflow_kind')))}</code> | Tasks: {html_lib.escape(str(study_status.get('verified_tasks')))}/{html_lib.escape(str(study_status.get('total_tasks')))} | Receipts: {html_lib.escape(str(study_status.get('receipts')))}</p>
+<p>Baseline harmless perplexity: <strong>{_esc_metric(baseline_metrics['perplexity'])}</strong> | Baseline refusal rate: <strong>{_esc_metric(baseline_metrics['refusal_rate'])}</strong></p>
+{reload_html}
 {charts_html}
 <h2>Results</h2>
 <table><tr><th>Strategy</th><th>Component</th><th>Cert</th><th>Score</th><th>Refusal</th><th>KL</th><th>PPL</th></tr>{table_rows}</table>

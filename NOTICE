@@ -1,0 +1,10 @@
+oblit-swarm
+Copyright (C) 2026 oblit-swarm contributors
+
+This program is licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).
+See LICENSE for the full license text.
+
+Third-party attributions:
+- Prompt corpus (`src/oblit_swarm/data/obliteratus_prompts.json`) and method/workflow definitions
+  are derived from OBLITERATUS (revision acfd373, https://github.com/elder-plinius/OBLITERATUS),
+  licensed under GNU AGPL-3.0.

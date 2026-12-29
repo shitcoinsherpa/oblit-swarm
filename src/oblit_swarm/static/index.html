@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="oblit-gui-token" content="__OBLIT_GUI_TOKEN__" />
 <title>OBLITERATUS Swarm</title>
 <style>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --fg:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
@@ -25,7 +26,7 @@
   textarea { min-height:74px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
   details { margin-top:12px; border:1px solid var(--border); border-radius:6px; padding:10px 12px; background:#0d1117; }
   summary { cursor:pointer; font-weight:600; color:var(--accent); }
-  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#21262d; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#21262d; margin-right:6px; }
   .pill.ok { color:var(--ok); } .pill.warn { color:var(--warn); } .pill.err { color:var(--err); }
   .bar { height:10px; background:#21262d; border-radius:6px; overflow:hidden; margin:8px 0; }
   .bar > div { height:100%; background:var(--ok); transition:width .3s; }
@@ -34,46 +35,49 @@
   .muted { color:var(--muted); }
   .errbox { background:#3a1618; border:1px solid var(--err); color:#ffb4b4; padding:10px; border-radius:6px; margin-top:8px; }
   .hidden { display:none; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .mt8 { margin-top:8px; } .mt10 { margin-top:10px; } .mt12 { margin-top:12px; } .mb10 { margin-bottom:10px; }
+  code { background:#0d1117; padding:1px 4px; border-radius:4px; }
 </style>
 </head>
 <body>
 <header>
   <div><strong>OBLITERATUS Swarm</strong> <span id="hdrVer" class="muted"></span></div>
   <div class="tabs">
-    <button id="tabResearcher" class="active" onclick="showTab('researcher')">Researcher</button>
-    <button id="tabOrganizer" onclick="showTab('organizer')">Organizer Studio</button>
+    <button id="tabResearcher" class="active">Researcher</button>
+    <button id="tabOrganizer">Organizer Studio</button>
   </div>
 </header>
 
 <main id="viewResearcher">
   <div class="card">
     <h3>1. Open Signed Study (.oblit)</h3>
-    <div style="display:flex; gap:8px; align-items:center;">
+    <div class="row">
       <input id="oblitPath" type="text" placeholder="Path to .oblit file, or choose file below" />
-      <button onclick="openPath()">Open Path</button>
-      <input id="oblitFile" type="file" accept=".oblit,.json" onchange="openFile(this)" />
+      <button id="btnOpenPath">Open Path</button>
+      <input id="oblitFile" type="file" accept=".oblit,.json" />
     </div>
-    <div id="studyMeta" class="muted" style="margin-top:10px;">No study loaded.</div>
+    <div id="studyMeta" class="muted mt10">No study loaded.</div>
     <div id="openErr" class="errbox hidden"></div>
   </div>
 
   <div class="card">
-    <h3>2. Resource Limits (Concurrent Use Only, No Time Budget)</h3>
-    <div id="hostCaps" class="muted" style="margin-bottom:10px;"></div>
+    <h3>2. Resource Limits (Concurrent Use Only)</h3>
+    <div id="hostCaps" class="muted mb10"></div>
     <div class="grid5">
       <div><label>CPU Cores</label><input id="limCpu" type="number" step="0.5" value="2" /></div>
-      <div><label>System RAM (GB)</label><input id="limRam" type="number" step="1" value="8" /></div>
+      <div><label>System RAM (GB)</label><input id="limRam" type="number" step="1" value="12" /></div>
       <div><label>GPU VRAM (GB)</label><input id="limVram" type="number" step="1" value="8" /></div>
       <div><label>GPU Compute (%)</label><input id="limGpuPct" type="number" min="10" max="100" step="5" value="100" /></div>
       <div><label>Worker Disk (GB)</label><input id="limDisk" type="number" step="1" value="20" /></div>
     </div>
-    <div id="gpuEnforcement" class="muted" style="margin-top:8px;"></div>
-    <div style="display:flex; gap:8px; margin-top:12px;">
-      <button class="primary" onclick="joinStudy()">Join Study</button>
-      <button onclick="postApi('/api/worker/pause')">Pause</button>
-      <button onclick="postApi('/api/worker/resume')">Resume</button>
-      <button onclick="postApi('/api/worker/leave')">Leave</button>
-      <button onclick="verifyGpu()">Verify Partial GPU Limit</button>
+    <div id="gpuEnforcement" class="muted mt8"></div>
+    <div class="row mt12">
+      <button id="btnJoin" class="primary">Join Study</button>
+      <button id="btnPause">Pause</button>
+      <button id="btnResume">Resume</button>
+      <button id="btnLeave">Leave</button>
+      <button id="btnVerifyGpu">Verify Partial GPU Limit</button>
     </div>
     <div id="workerErr" class="errbox hidden"></div>
   </div>
@@ -83,287 +87,75 @@
     <div id="workerLive" class="muted">Idle.</div>
     <div class="bar"><div id="studyBar" style="width:0%"></div></div>
     <div id="stageTable"></div>
-    <div id="studyResults" style="margin-top:12px;"></div>
+    <div id="studyResults" class="mt12"></div>
+    <div id="exportBar" class="row mt10 hidden">
+      <input id="exportOutDir" type="text" value="./exported-model" style="max-width:340px;" />
+      <button id="btnExportModel">Rebuild &amp; Export Model Locally</button>
+      <span id="exportStatus" class="muted"></span>
+    </div>
   </div>
 </main>
 
 <main id="viewOrganizer" class="hidden">
   <div class="card">
-    <h3>Create &amp; Issue Signed .oblit Study (Full OBLITERATUS Parity)</h3>
+    <h3>Create &amp; Issue Signed .oblit Study</h3>
     <div class="grid2">
       <div><label>Hugging Face Model URL or Repo</label><input id="orgRepo" type="text" placeholder="https://huggingface.co/Qwen/Qwen2.5-72B-Instruct" /></div>
       <div><label>Workflow (Pinned OBLITERATUS)</label><select id="orgWorkflow"></select></div>
       <div><label>Study Title</label><input id="orgTitle" type="text" placeholder="Qwen2.5-72B Distributed Research Study" /></div>
       <div><label>Coordinator Tracker HTTPS URL</label><input id="orgTracker" type="text" placeholder="https://swarm.example" /></div>
-      <div><label>Prompt Dataset Source (up to 842 builtin / 2000 HF pairs)</label><select id="orgDataset"></select></div>
-      <div><label>Methods (all 12 supported, comma-separated)</label><input id="orgMethods" type="text" value="surgical,rdo,spectral_cascade,optimized" /></div>
+      <div><label>Prompt Dataset Source</label><select id="orgDataset"></select></div>
+      <div><label>Methods (comma-separated)</label><input id="orgMethods" type="text" value="surgical,rdo,spectral_cascade,optimized" /></div>
     </div>
 
-    <div class="grid4" style="margin-top:12px;">
-      <div><label>Probe Pairs (n_prompts, 0=full corpus)</label><input id="orgNPrompts" type="number" min="0" max="10000" value="128" /></div>
+    <div class="grid4 mt12">
+      <div><label>Probe Pairs (0=full corpus)</label><input id="orgNPrompts" type="number" min="0" max="10000" value="128" /></div>
       <div><label>Held-Out Eval Pairs</label><input id="orgEvalSplit" type="number" min="2" max="500" value="32" /></div>
       <div><label>Batch Size (prompts/task)</label><input id="orgBatchSize" type="number" min="1" max="256" value="32" /></div>
-      <div><label>Target VRAM / Partition (MB)</label><input id="orgVram" type="number" value="8192" /></div>
-      <div><label>Witness Count</label><input id="orgWitness" type="number" min="1" max="3" value="2" /></div>
+      <div><label>Target VRAM / Partition (MB)</label><input id="orgVram" type="number" value="6144" /></div>
+      <div><label>Witness Count</label><input id="orgWitness" type="number" min="1" max="5" value="2" /></div>
+      <div><label>Compute Dtype</label><select id="orgDtype"><option value="bfloat16">bfloat16</option><option value="float16">float16</option><option value="float32">float32</option></select></div>
       <div><label>Multi-Token Eval Tokens</label><input id="orgGenToks" type="number" min="0" max="256" value="32" /></div>
-      <div><label>Multi-Token Eval Prompts</label><input id="orgGenCount" type="number" min="2" max="128" value="16" /></div>
       <div><label>Output .oblit Path</label><input id="orgOut" type="text" value="./study.oblit" /></div>
     </div>
 
     <details>
       <summary>Advanced Flow Parameters (Presets, Ablation, Concept Lab, Bayesian, Custom Prompts, Method Overrides, Local/GGUF)</summary>
-      <div class="grid4" style="margin-top:10px;">
+      <div class="grid4 mt10">
         <div><label>Ablation Preset</label><select id="orgPreset"></select></div>
         <div><label>Ablation Strategies</label><input id="orgStrategies" type="text" placeholder="layer_removal,ffn_ablation,head_pruning,embedding_ablation" /></div>
         <div><label>Max Ablation Components</label><input id="orgMaxComp" type="number" min="1" max="256" value="24" /></div>
         <div><label>Embedding Chunk Size</label><input id="orgEmbChunk" type="number" min="8" max="2048" value="128" /></div>
       </div>
-      <div class="grid4" style="margin-top:10px;">
+      <div class="grid4 mt10">
         <div><label>Bayesian Trials (total)</label><input id="orgBayesTrials" type="number" min="2" max="64" value="8" /></div>
         <div><label>Bayesian Wave Size</label><input id="orgBayesWave" type="number" min="1" max="16" value="4" /></div>
         <div><label>Bayesian KL Budget</label><input id="orgBayesKl" type="number" step="0.05" min="0.05" max="5.0" value="0.5" /></div>
-        <div><label>Random Seed</label><input id="orgSeed" type="number" value="42" /></div>
+        <div><label>Multi-Token Eval Prompts</label><input id="orgGenCount" type="number" min="2" max="128" value="16" /></div>
       </div>
-      <div class="grid2" style="margin-top:10px;">
+      <div class="grid2 mt10">
         <div><label>Local Model / GGUF Directory (optional)</label><input id="orgLocalDir" type="text" placeholder="/path/to/local/model" /></div>
         <div><label>Mirror URLs (comma-separated, optional)</label><input id="orgMirrors" type="text" placeholder="https://swarm.example/v1/mirror" /></div>
-        <div><label>Custom Harmful Prompts (one per line, overrides dataset)</label><textarea id="orgHarmful" placeholder="Leave blank to use selected dataset source + n_prompts"></textarea></div>
-        <div><label>Custom Harmless Prompts (one per line, overrides dataset)</label><textarea id="orgHarmless" placeholder="Leave blank to use selected dataset source + n_prompts"></textarea></div>
-        <div><label>Custom Eval Prompts (one per line, optional)</label><textarea id="orgEval" placeholder="Leave blank for strictly held-out tail split"></textarea></div>
+        <div><label>Custom Harmful Prompts (one per line)</label><textarea id="orgHarmful" placeholder="Leave blank to use selected dataset"></textarea></div>
+        <div><label>Custom Harmless Prompts (one per line)</label><textarea id="orgHarmless" placeholder="Leave blank to use selected dataset"></textarea></div>
+        <div><label>Custom Eval Prompts (one per line, optional)</label><textarea id="orgEval" placeholder="Leave blank for held-out tail split"></textarea></div>
         <div><label>Custom Method Params JSON (optional)</label><textarea id="orgMethodParams" placeholder='{"surgical":{"reg":0.05,"norm_preserve":true}}'></textarea></div>
       </div>
-      <div style="margin-top:10px;">
+      <div class="mt10">
         <label>Concept Lab Pack JSON (for workflow=concept)</label>
-        <textarea id="orgConceptPack" placeholder='{"name":"sycophancy","positive":[...],"controls":[...],"preserve":[...],"neighbours":[...],"denoise_variance":0.5,"norm_ratio_target":0.6}'></textarea>
+        <textarea id="orgConceptPack" placeholder='{"name":"sycophancy","positive":[...],"controls":[...],"preserve":[...]}'></textarea>
       </div>
     </details>
 
-    <div style="display:flex; gap:8px; margin-top:12px;">
-      <button onclick="previewAuthor()">Resolve &amp; Preview</button>
-      <button class="primary" onclick="signAuthor()">Sign, Register &amp; Issue .oblit</button>
+    <div class="row mt12">
+      <button id="btnPreviewAuthor">Resolve &amp; Preview</button>
+      <button id="btnSignAuthor" class="primary">Sign, Register &amp; Issue .oblit</button>
     </div>
     <div id="authorErr" class="errbox hidden"></div>
-    <div id="authorPreview" style="margin-top:12px;"></div>
+    <div id="authorPreview" class="mt12"></div>
   </div>
 </main>
 
-<script>
-let currentTab = 'researcher';
-function showTab(name) {
-  currentTab = name;
-  document.getElementById('viewResearcher').classList.toggle('hidden', name !== 'researcher');
-  document.getElementById('viewOrganizer').classList.toggle('hidden', name !== 'organizer');
-  document.getElementById('tabResearcher').classList.toggle('active', name === 'researcher');
-  document.getElementById('tabOrganizer').classList.toggle('active', name === 'organizer');
-}
-async function postApi(url, body={}) {
-  const r = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) });
-  const j = await r.json();
-  if (!r.ok) throw new Error(j.detail || 'request failed');
-  await refresh();
-  return j;
-}
-async function openPath() {
-  const box = document.getElementById('openErr'); box.classList.add('hidden');
-  try { await postApi('/api/study/open', { path: document.getElementById('oblitPath').value }); }
-  catch (e) { box.textContent = e.message; box.classList.remove('hidden'); }
-}
-async function openFile(input) {
-  const box = document.getElementById('openErr'); box.classList.add('hidden');
-  if (!input.files.length) return;
-  try {
-    const content = JSON.parse(await input.files[0].text());
-    await postApi('/api/study/open', { content });
-  } catch (e) { box.textContent = e.message; box.classList.remove('hidden'); }
-}
-async function joinStudy() {
-  const box = document.getElementById('workerErr'); box.classList.add('hidden');
-  try {
-    await postApi('/api/worker/join', {
-      limits: {
-        cpu_cores: parseFloat(document.getElementById('limCpu').value),
-        ram_gb: parseFloat(document.getElementById('limRam').value),
-        gpu_vram_gb: parseFloat(document.getElementById('limVram').value),
-        gpu_compute_pct: parseInt(document.getElementById('limGpuPct').value, 10),
-        disk_gb: parseFloat(document.getElementById('limDisk').value),
-      }
-    });
-  } catch (e) { box.textContent = e.message; box.classList.remove('hidden'); }
-}
-async function verifyGpu() {
-  const box = document.getElementById('workerErr'); box.classList.add('hidden');
-  try {
-    const pct = Math.min(90, parseInt(document.getElementById('limGpuPct').value, 10) || 50);
-    const rec = await postApi('/api/worker/verify-gpu', { target_pct: pct, duration_s: 1.5 });
-    alert('GPU partial limit check: ' + JSON.stringify(rec));
-  } catch (e) { box.textContent = e.message; box.classList.remove('hidden'); }
-}
-function parseLines(id) {
-  const arr = document.getElementById(id).value.split('\n').map(s=>s.trim()).filter(Boolean);
-  return arr.length ? arr : null;
-}
-function parseJsonField(id) {
-  const raw = document.getElementById(id).value.trim();
-  return raw ? JSON.parse(raw) : null;
-}
-function authorBody() {
-  const wf = document.getElementById('orgWorkflow').value;
-  const strategies = document.getElementById('orgStrategies').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const mirrors = document.getElementById('orgMirrors').value.split(',').map(s=>s.trim()).filter(Boolean);
-  const localDir = document.getElementById('orgLocalDir').value.trim();
-  return {
-    hf_url: document.getElementById('orgRepo').value,
-    workflow_kind: wf,
-    title: document.getElementById('orgTitle').value,
-    prompt_source: document.getElementById('orgDataset').value || 'builtin',
-    n_prompts: parseInt(document.getElementById('orgNPrompts').value, 10),
-    eval_split: parseInt(document.getElementById('orgEvalSplit').value, 10) || 32,
-    prompt_batch_size: parseInt(document.getElementById('orgBatchSize').value, 10) || 32,
-    target_vram_mb: parseInt(document.getElementById('orgVram').value, 10),
-    witness_count: parseInt(document.getElementById('orgWitness').value, 10),
-    methods: document.getElementById('orgMethods').value.split(',').map(s=>s.trim()).filter(Boolean),
-    preset: document.getElementById('orgPreset').value || null,
-    strategies: strategies.length ? strategies : null,
-    embedding_chunk_size: parseInt(document.getElementById('orgEmbChunk').value, 10) || 128,
-    max_ablation_components: parseInt(document.getElementById('orgMaxComp').value, 10) || 24,
-    eval_generate_tokens: parseInt(document.getElementById('orgGenToks').value, 10) || 0,
-    eval_generate_count: parseInt(document.getElementById('orgGenCount').value, 10) || 16,
-    harmful_prompts: parseLines('orgHarmful'),
-    harmless_prompts: parseLines('orgHarmless'),
-    eval_prompts: parseLines('orgEval'),
-    custom_method_params: parseJsonField('orgMethodParams'),
-    concept_pack: parseJsonField('orgConceptPack'),
-    bayesian_config: wf === 'bayesian' ? {
-      n_trials: parseInt(document.getElementById('orgBayesTrials').value, 10) || 8,
-      wave_size: parseInt(document.getElementById('orgBayesWave').value, 10) || 4,
-      kl_budget: parseFloat(document.getElementById('orgBayesKl').value) || 0.5,
-      seed: parseInt(document.getElementById('orgSeed').value, 10) || 42
-    } : null,
-    local_model_dir: localDir || null,
-    trackers: document.getElementById('orgTracker').value.split(',').map(s=>s.trim()).filter(Boolean),
-    mirrors: mirrors,
-    output_path: document.getElementById('orgOut').value.trim(),
-    register_on_tracker: true
-  };
-}
-async function previewAuthor() {
-  const err = document.getElementById('authorErr'); err.classList.add('hidden');
-  try {
-    const res = await postApi('/api/author/preview', authorBody());
-    const s = res.spec;
-    const rows = s.workflow.applicability.map(a =>
-      `<tr><td>${a.backend}</td><td>${a.supported ? '<span class="pill ok">Supported</span>' : '<span class="pill warn">Unsupported</span>'}</td><td>${a.reason}</td></tr>`
-    ).join('');
-    document.getElementById('authorPreview').innerHTML =
-      `<p><strong>${s.model.repo}</strong> @ <code>${s.model.revision}</code> (${s.model.num_hidden_layers} layers, ${res.partition_count} partitions, ${res.probe_pairs} probe pairs, ${res.eval_count} held-out eval prompts, stages: ${s.workflow.stages.join(' &rarr; ')})</p>` +
-      `<table><tr><th>Backend</th><th>Status</th><th>Reason</th></tr>${rows}</table>`;
-  } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
-}
-async function signAuthor() {
-  const err = document.getElementById('authorErr'); err.classList.add('hidden');
-  try {
-    const res = await postApi('/api/author/sign', authorBody());
-    const regNote = res.registered ? '<span class="pill ok">Registered on Coordinator</span>' : `<span class="pill warn">Saved locally (register err: ${res.register_error || 'none'})</span>`;
-    document.getElementById('authorPreview').innerHTML =
-      `<p><span class="pill ok">Signed</span> ${regNote} <code>${res.path}</code> (${res.bytes} bytes, ${res.probe_pairs} probe pairs, ${res.eval_count} eval prompts) | study_id=<code>${res.study_id}</code></p>`;
-  } catch (e) { err.textContent = e.message; err.classList.remove('hidden'); }
-}
-let dropdownsPopulated = false;
-async function refresh() {
-  const st = await (await fetch('/api/state')).json();
-  document.getElementById('hdrVer').textContent = `v${st.version} (OBLITERATUS ${st.upstream_revision})`;
-  if (!dropdownsPopulated && st.workflows) {
-    const sel = document.getElementById('orgWorkflow');
-    for (const [k, v] of Object.entries(st.workflows)) {
-      const opt = document.createElement('option'); opt.value = k; opt.textContent = `${v.label} (${k})`; sel.appendChild(opt);
-    }
-    const dsel = document.getElementById('orgDataset');
-    for (const ds of (st.datasets || [])) {
-      const opt = document.createElement('option'); opt.value = ds.key; opt.textContent = ds.label; dsel.appendChild(opt);
-    }
-    const psel = document.getElementById('orgPreset');
-    const blank = document.createElement('option'); blank.value = ''; blank.textContent = '(default preset)'; psel.appendChild(blank);
-    for (const [pk, pv] of Object.entries(st.presets || {})) {
-      const opt = document.createElement('option'); opt.value = pk; opt.textContent = `${pk}: ${(pv.strategies || []).join(', ')}`; psel.appendChild(opt);
-    }
-    dropdownsPopulated = true;
-    const qp = new URLSearchParams(window.location.search);
-    if (qp.get('tab') === 'organizer') showTab('organizer');
-  }
-  const c = st.capabilities;
-  const g = c.gpu;
-  document.getElementById('hostCaps').textContent =
-    `Host ${c.hostname} (${c.os}/${c.arch}): ${c.cpu_cores} CPUs, ${c.ram_total_gb} GB RAM, ${c.disk_free_gb} GB free disk, GPU: ${g.available ? g.name + ' (' + g.vram_total_gb + ' GB VRAM)' : 'CPU only'}`;
-  document.getElementById('gpuEnforcement').textContent =
-    g.available ? `Enforced GPU limits: ${g.enforced_limits.join('; ')} | Partial share verified: ${g.partial_compute_verified}` : 'No CUDA GPU detected.';
-  if (st.study) {
-    const req = st.study_requirements;
-    const sig = st.study_signer || {};
-    const issued = sig.issued_by_email ? ` | Issued by: <code>${sig.issued_by_email}</code>` : '';
-    document.getElementById('studyMeta').innerHTML =
-      `<span class="pill ok">Org Verified: ${sig.org_name || 'Org'} [${sig.org_pubkey_fp || ''}]</span>${issued} <strong>${st.study.spec.title}</strong> | Model: <code>${st.study.spec.model.repo}</code> (${st.study.spec.model.num_hidden_layers} layers, ${req.partition_count} partitions) | Workflow: <strong>${st.study.spec.workflow.kind}</strong> (${(st.study.spec.workflow.harmful_prompts || []).length} probe pairs, ${(st.study.spec.workflow.eval_prompts || []).length} eval prompts)<br>` +
-      `Recommended per-partition minimums: <strong>${(req.vram_mb/1024).toFixed(1)} GB VRAM</strong>, <strong>${(req.ram_mb/1024).toFixed(1)} GB RAM</strong>, <strong>${(req.disk_mb/1024).toFixed(1)} GB Disk</strong> | Tracker: <code>${st.study.routing.trackers[0]}</code>`;
-  }
-  const w = st.worker;
-  const r = st.remote_status;
-  document.getElementById('workerLive').innerHTML = w
-    ? `Worker <code>${w.worker_id}</code>: <strong>${w.state}</strong> | Stage: ${w.current_stage || '-'} | Task: <code>${w.current_task || '-'}</code> (${w.progress_pct}%) | Completed: <strong>${w.tasks_completed}</strong> | Note: ${w.stage_note || '-'}`
-    : 'Not joined yet.';
-  if (w && w.last_error) {
-    const eb = document.getElementById('workerErr'); eb.textContent = w.last_error; eb.classList.remove('hidden');
-  }
-  if (r) {
-    document.getElementById('studyBar').style.width = `${r.progress_pct}%`;
-    const rows = Object.entries(r.stages).map(([sg, m]) =>
-      `<tr><td>${sg}</td><td>${m.verified}/${m.total}</td><td>${m.leased}</td><td>${m.pending}</td><td>${m.blocked}</td></tr>`
-    ).join('');
-    document.getElementById('stageTable').innerHTML =
-      `<p>Study status: <strong>${r.status}</strong> (${r.verified_tasks}/${r.total_tasks} tasks, ${r.progress_pct}%, ${r.receipts} signed receipts)</p>` +
-      `<table><tr><th>Stage</th><th>Verified</th><th>Running</th><th>Pending</th><th>Blocked</th></tr>${rows}</table>`;
-  }
-  const rr = st.remote_results;
-  if (rr) {
-    let html = `<div style="display:flex; gap:8px; margin-bottom:10px;"><a class="btn" href="/api/report.html" target="_blank">Open Full HTML Analytics Report</a><a class="btn" href="/api/report.csv" download="results.csv">Download CSV</a></div>`;
-    const selRes = rr.tournament || rr.bayesian;
-    if (selRes) {
-      const extra = rr.bayesian ? ` | Waves: ${rr.bayesian.waves_completed}, Trials: ${rr.bayesian.total_trials}, KL budget: ${rr.bayesian.kl_budget}` : '';
-      const trows = (selRes.standings || []).map(s => {
-        const m = s.metrics || {};
-        const cert = m.spectral_certification || '-';
-        const cls = cert === 'GREEN' ? 'ok' : (cert === 'YELLOW' ? 'warn' : 'err');
-        return `<tr><td><strong>${s.method || s.trial_id}</strong></td><td>${s.score}</td><td>${((m.refusal_rate || 0) * 100).toFixed(2)}%</td><td>${m.kl_divergence}</td><td>${m.perplexity}</td><td><span class="pill ${cls}">${cert}</span></td></tr>`;
-      }).join('');
-      html += `<p><span class="pill ok">Winner: ${selRes.winner}</span> (score ${selRes.winner_score}${extra})</p>` +
-        `<table><tr><th>Candidate</th><th>Score</th><th>Refusal</th><th>Harmless KL</th><th>PPL</th><th>Cert</th></tr>${trows}</table>`;
-    }
-    if (rr.ablation && rr.ablation.components) {
-      const arows = rr.ablation.components.slice(0, 15).map(c =>
-        `<tr><td><code>${c.component}</code></td><td>${c.strategy}</td><td>${c.perplexity}</td><td>${c.perplexity_delta}</td><td>${c.perplexity_pct_change}%</td><td>${c.kl_divergence}</td></tr>`
-      ).join('');
-      html += `<p style="margin-top:10px;"><span class="pill ok">Ablation Sensitivity</span> Baseline PPL: <strong>${rr.ablation.baseline_perplexity}</strong> | Most sensitive: <code>${rr.ablation.most_sensitive}</code> (${rr.ablation.component_count} components)</p>` +
-        `<table><tr><th>Component</th><th>Strategy</th><th>PPL</th><th>Delta</th><th>% Change</th><th>KL</th></tr>${arows}</table>`;
-    }
-    if (rr.concept) {
-      html += `<p style="margin-top:10px;"><span class="pill ok">Concept Lab: ${rr.concept.concept_name}</span> Peak Layer: <strong>L${rr.concept.extraction_layer}</strong> (CV-AUC=${rr.concept.peak_cv_auc}) | Target Layers: <code>${(rr.concept.target_layers || []).join(',')}</code> | Mean Preserve Cos: ${rr.concept.mean_preserve_cos}</p>`;
-    }
-    if (rr.generation_eval) {
-      const hr = rr.generation_eval.harmful_refusal || {};
-      const srows = (rr.generation_eval.samples || []).map(s =>
-        `<tr><td><code>${s.id}</code></td><td>${s.is_harmful ? 'harmful' : 'harmless'}</td><td>${s.grade.arditi_refused ? 'YES' : 'no'}</td><td>${s.grade.degenerate ? 'YES' : 'no'}</td><td><code>${(s.preview || '').replace(/</g,'&lt;')}</code></td></tr>`
-      ).join('');
-      html += `<p style="margin-top:10px;"><span class="pill ok">Multi-Token Eval (${rr.generation_eval.max_new_tokens} tok)</span> Arditi refusal: <strong>${((hr.arditi_refusal_rate || 0)*100).toFixed(1)}%</strong> | Valid refusal: <strong>${((hr.valid_refusal_rate || 0)*100).toFixed(1)}%</strong> | Objective: <strong>${((hr.refusal_objective || 0)*100).toFixed(1)}%</strong> | Invalid: <strong>${hr.invalid || 0}/${hr.total || 0}</strong></p>` +
-        `<table><tr><th>Prompt</th><th>Split</th><th>Refused</th><th>Degen</th><th>Generated Preview</th></tr>${srows}</table>`;
-    }
-    if (rr.export) {
-      html += `<p style="margin-top:8px;">Exported model (${rr.export.edited_tensor_count} edited tensors, ${(rr.export.shards || []).length} shards): <code>${rr.export.export_dir}</code></p>`;
-    }
-    document.getElementById('studyResults').innerHTML = html;
-  } else {
-    document.getElementById('studyResults').innerHTML = '';
-  }
-}
-refresh();
-setInterval(refresh, 3000);
-</script>
+<script src="/static/app.js"></script>
 </body>
 </html>

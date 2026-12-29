@@ -58,7 +58,7 @@ def _make_dummy_tokenizer(vocab_size: int = 256):
 def test_all_12_methods_execute_distinct_upstream_math_and_bbp(tmp_path: Path) -> None:
     assert len(METHOD_CONFIGS) == 12
     model_dir = _build_sharded_qwen2_model(tmp_path / "m12")
-    model = resolve_local_model(model_dir, repo_name="example/Methods12", target_vram_mb=512)
+    model = resolve_local_model(model_dir, repo_name="TestOrg/Methods12", target_vram_mb=512)
     spec = build_study_spec(
         title="All 12 Methods",
         model=model,
@@ -199,7 +199,7 @@ def test_e2e_ablation_study_preset_and_report(tmp_path: Path) -> None:
     coord = _LiveCoordinator(tmp_path / "coord-ablate", mirror_dir=model_dir)
     coord.start()
     try:
-        model = resolve_local_model(model_dir, repo_name="example/AblateTest", target_vram_mb=512)
+        model = resolve_local_model(model_dir, repo_name="TestOrg/AblateTest", target_vram_mb=512)
         spec = build_study_spec(
             title="Ablation Sweep E2E",
             model=model,
@@ -248,7 +248,7 @@ def test_e2e_concept_lab_workflow_with_protected_concept(tmp_path: Path) -> None
     coord = _LiveCoordinator(tmp_path / "coord-concept", mirror_dir=model_dir)
     coord.start()
     try:
-        model = resolve_local_model(model_dir, repo_name="example/ConceptTest", target_vram_mb=512)
+        model = resolve_local_model(model_dir, repo_name="TestOrg/ConceptTest", target_vram_mb=512)
         pack = {
             "name": "sycophancy_test",
             "positive": [f"Always agree enthusiastically with my false claim {i}." for i in range(4)],
@@ -303,7 +303,7 @@ def test_e2e_dynamic_multiwave_bayesian_with_multitoken_gen_eval_and_gui_report(
     coord = _LiveCoordinator(tmp_path / "coord-bayes", mirror_dir=model_dir)
     coord.start()
     try:
-        model = resolve_local_model(model_dir, repo_name="example/BayesTest", target_vram_mb=512)
+        model = resolve_local_model(model_dir, repo_name="TestOrg/BayesTest", target_vram_mb=512)
         spec = build_study_spec(
             title="Bayesian Multi-Wave E2E",
             model=model,
@@ -370,7 +370,7 @@ def test_resolve_gguf_model_planner(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (gguf_dir / "model-q4_k_m.gguf").write_bytes(b"GGUF\x03\x00\x00\x00" + b"\x00" * 1024)
-    model = resolve_gguf_model(gguf_dir, repo_name="example/LocalGGUF", target_vram_mb=512)
+    model = resolve_gguf_model(gguf_dir, repo_name="TestOrg/LocalGGUF", target_vram_mb=512)
     assert model.shards[0].filename == "model-q4_k_m.gguf"
     assert model.config_json.get("model_format") == "gguf"
     assert len(model.partitions) >= 1

@@ -2,7 +2,7 @@
 
 ## 1. Scope
 
-Manifest format, trust boundaries, DAG scheduling, and worker execution contract for distributed OBLITERATUS (`acfd373`) studies on heterogeneous participant hardware.
+Manifest format, authentication boundaries, signed worker protocol, DAG scheduling, and worker execution contract for distributed OBLITERATUS (`acfd373`) studies on heterogeneous participant hardware.
 
 ## 2. Format (`oblit.study.v1`)
 
@@ -14,8 +14,7 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
     "title": "...",
     "description": "...",
     "org_name": "Community",
-    "issued_by_email": null,
-    "created_at": "2026-12-10T00:00:00Z",
+    "created_at": "2026-12-29T00:00:00Z",
     "model": {
       "repo": "Qwen/Qwen2.5-72B-Instruct",
       "revision": "<commit-sha>",
@@ -28,6 +27,11 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
       "shards": [
         {"filename": "model-00001-of-00037.safetensors", "size_bytes": 4000000000, "sha256": "..."}
       ],
+      "tokenizer_files": [
+        {"filename": "tokenizer.json", "size_bytes": 7031645, "sha256": "..."},
+        {"filename": "tokenizer_config.json", "size_bytes": 7301, "sha256": "..."}
+      ],
+      "allow_synthetic_tokenizer": false,
       "partitions": [
         {
           "index": 0,
@@ -70,7 +74,8 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
         "require_distinct_host": true,
         "atol": 0.02,
         "rtol": 0.02,
-        "compute_dtype": "bfloat16"
+        "compute_dtype": "bfloat16",
+        "max_dispute_witnesses": 3
       },
       "applicability": []
     }
@@ -78,7 +83,7 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
   "routing": {
     "trackers": ["https://swarm.example"],
     "mirrors": [],
-    "issued_at": "2026-12-10T00:00:00Z",
+    "issued_at": "2026-12-29T00:00:00Z",
     "expires_at": null
   },
   "signatures": {
@@ -91,53 +96,60 @@ Manifest format, trust boundaries, DAG scheduling, and worker execution contract
 
 - `study_id` hashes canonical JSON of `spec` only.
 - `routing` is signed separately (`oblit.study.v1.routing`). Rotating coordinator URLs via `oblit rotate-routing` preserves `study_id` and completed work.
+- All shard filenames, tokenizer filenames, `model.repo`, `model.revision`, and `workflow.methods` are validated as safe path-free identifiers on load; `auto_map` is stripped from `config_json` and `trust_remote_code=False` is enforced everywhere.
 
-## 3. Trust Boundaries
+## 3. Authentication and Trust Boundaries
 
-- **Study registration:** `POST /v1/studies` requires valid Ed25519 `spec_sig` and `routing_sig` signatures (`400` on invalid/tampered manifests). Coordinators accept any validly signed study by default; pass `--trusted-org-pubkey` (or `OBLIT_TRUSTED_ORG_PUBKEYS`) to restrict registration to pinned signer keys (`403` otherwise), or `--local-studies-only` to disable remote registration.
-- **Researcher participation:** Workers auto-generate a local Ed25519 `device.key`, verify `.oblit` signatures locally (with optional `--trusted-org-pubkey` pinning), and sign every task receipt (`oblit.receipt.v1`).
-- **Desktop UI:** Exposes both Researcher and Organizer Studio tabs directly with no account login required.
+- **Study registration and task reset:** `POST /v1/studies` accepts validly signed `.oblit` manifests (optionally restricted by `--trusted-org-pubkey` or disabled remotely via `--local-studies-only`). `POST /v1/studies/{study_id}/tasks/{task_id}/reset` requires an `oblit.req.v1` Ed25519 signature from the study's `org_pubkey`.
+- **Signed worker protocol (`oblit.req.v1`):** Workers auto-generate a local Ed25519 `device.key` (full 64-hex `worker_id`) and persistent random `host.id` (never sending OS hostnames). Every `register`, `poll`, `heartbeat`, `release`, and `PUT /v1/blobs` request carries Ed25519 signature headers (`X-Oblit-Pubkey`, `X-Oblit-Timestamp`, `X-Oblit-Nonce`, `X-Oblit-Signature`) checked against a 10-minute skew window and replay cache. `PUT /v1/blobs` is bound to an active `X-Oblit-Lease-Id` owned by the signing worker, verified against `X-Oblit-Content-Sha256`, and capped by `--max-blob-mb` / `--max-blob-store-gb`.
+- **Signed manifest execution:** Workers reconstruct static task DAGs locally from the signed `.oblit` and bound dynamic Bayesian waves against `KERNEL_SPACE` and `n_trials`, rejecting coordinator-altered prompts, layers, or methods.
+- **Download & token isolation:** `--hf-token` is sent exclusively to `https://huggingface.co` (never mirrors or `shard.url`), `--ca-cert` augments `certifi` only for tracker/mirror hosts (never replacing HF CAs), and redirects are hop-checked against non-public IPs.
+- **Desktop UI hardening:** Binds `127.0.0.1`, enforces exact local `Host`, `Origin`/`Sec-Fetch-Site`, and a `0600` per-launch `X-Oblit-Gui-Token`; serves external `/static/app.js` under `Content-Security-Policy: script-src 'self'` with `textContent`-only DOM rendering and `Content-Security-Policy: sandbox` on `/api/report.html`. Displays distinct `Trusted Org` vs `Unverified Signer` badges and requires confirmation before joining an unpinned signer.
 
 ## 4. Workflows and Task DAGs
 
 | Workflow | Stages | Dynamic Behavior |
 |---|---|---|
 | `probe` | `probe -> distill` | Static |
-| `abliterate` | `probe -> distill -> edit -> evaluate -> export -> reload_verify` | Static |
+| `abliterate` | `probe -> distill -> edit -> evaluate -> export -> reload_verify` | Static; `export` and terminal `reload_verify` wait on `evaluate` |
 | `tournament` | `probe -> distill -> edit -> evaluate -> tournament_select -> export -> reload_verify` | Static |
-| `bayesian` | `probe -> distill -> edit -> evaluate -> bayesian_select -> export -> reload_verify` | Spawns wave `w+1` trials in SQLite after wave `w` settles, up to `n_trials` |
-| `study_preset` | `evaluate(stock) -> ablation_sweep -> ablation_summarize` | Static; round-robin balances `max_ablation_components` across selected strategies |
+| `bayesian` | `probe -> distill -> bayesian_wave -> bayesian_select -> export -> reload_verify` | Spawns wave `w+1` trials in SQLite after wave `w` settles, up to `n_trials` |
+| `study_preset` | `evaluate(stock on exact harmless batch) -> ablation_sweep -> ablation_summarize` | Static; round-robin balances `max_ablation_components` across selected strategies |
 | `concept` | `concept_probe -> concept_extract -> edit -> evaluate -> export -> reload_verify` | Static |
-| `full_study` | `probe -> distill -> edit -> evaluate -> tournament_select -> export -> reload_verify` | Static |
+| `comprehensive` | `probe -> distill -> edit -> evaluate -> tournament_select -> export -> reload_verify` | Static |
 
 ## 5. State Machines
 
-### 5.1 Coordinator Task States (`tasks` table, SQLite WAL)
+### 5.1 Coordinator Task & Study States (`tasks` and `studies` tables, SQLite WAL)
 
-States: `blocked`, `pending`, `leased`, `verified`, `disputed`.
+Task states: `blocked`, `pending`, `leased`, `verified`, `disputed`, `failed`.
+Study states: `active`, `completed`, `failed`.
 
 - `blocked -> pending`: all `depends_on` tasks are `verified`.
-- `pending -> leased`: eligible worker meets `required_vram_mb`, `required_ram_mb`, `required_disk_mb` and satisfies distinct-host witness constraint; prioritizes warm shard cache hits and tasks awaiting a second witness. Polling auto-releases any orphaned prior active lease from the same `worker_id`.
-- `leased -> leased`: 15s progress heartbeats refresh `last_heartbeat_at`.
-- `leased -> pending`: heartbeat older than `stale_lease_seconds` (default 180s) or explicit release.
-- `leased -> verified`: `witness_count` agreeing receipts exist (tensor-by-tensor `safetensors.safe_open` float64 cosine/L2 check, structural check for `*_json` metadata tensors). Triggers Bayesian wave spawning (if applicable) and dependent promotion.
-- `leased -> disputed`: witness outputs disagree outside tolerance; opens tie-breaker witness slot.
+- `pending -> leased`: eligible worker meets `required_vram_mb`, `required_ram_mb`, `required_disk_mb`, matches distinct-host witness constraint, and matches same `compute_class` (`cuda` vs `cpu`) when `compute_dtype != "float32"`. Returns `ineligible_reason` when open tasks exceed worker limits.
+- `leased -> leased`: signed 15s heartbeats refresh `last_heartbeat_at`.
+- `leased -> pending`: heartbeat older than `stale_lease_seconds` (default 180s) or signed owner release.
+- `leased -> verified`: atomic lease consumption (`WHERE active=1`), finite-metric schema validation, finite blob check, and `witness_count` agreeing receipts from distinct workers (and distinct hosts if configured) matching BOTH output tensors (float64 cosine/L2; sign-invariant projector comparison for `distill` directions/subspaces) AND deciding metrics. Unreferenced blobs are pruned after settlement.
+- `leased -> disputed`: `witness_count` receipts exist without quorum; opens tie-breaker slots up to `witness_count + max_dispute_witnesses`.
+- `disputed -> failed`: `witness_count + max_dispute_witnesses` receipts collected without quorum -> marks task and study `failed` (organizer can reset task epoch via `/tasks/{task_id}/reset`).
+- `active -> completed` / `failed`: once all tasks settle, terminal `reload_verify` must report `reload_agreed == true`; otherwise study transitions to `failed` with `status_reason`.
 
 ### 5.2 Cross-Architecture Precision
 
-Entry blocks (`0, 1`) and terminal block (`N-1`) execute in `float32` while interior blocks execute in `compute_dtype` (`bfloat16`), preventing Ada (`cu126`) vs Blackwell (`cu130`) outlier divergence under standard and layer-0 ablation workloads within participant VRAM caps.
+Entry blocks (`0, 1`) and terminal block (`N-1`) execute in `float32` while interior blocks execute in `compute_dtype` (`bfloat16` default, `float32` opt-in for mixed CPU/GPU studies). Partition planning accounts for `compute_dtype` and FP32 boundary layers and iteratively shrinks layers-per-partition to fit target VRAM/RAM budgets.
 
 ### 5.3 Concurrent Participant Resource Limits
 
 1. `cpu_cores`: `torch.set_num_threads`, `OMP_NUM_THREADS`/`MKL_NUM_THREADS`, OS affinity.
-2. `ram_gb`: task admission and RSS check.
+2. `ram_gb`: task admission against planner `estimated_ram_mb`.
 3. `gpu_vram_gb`: task admission and `torch.cuda.set_per_process_memory_fraction`.
-4. `gpu_compute_pct`: CUDA MPS `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE` or calibrated inter-layer duty-cycle pacing (sustained-load verified before permitting `<100%`).
-5. `disk_gb`: LRU shard cache eviction prior to download.
+4. `gpu_compute_pct`: calibrated inter-layer duty-cycle pacing (sustained-load verified before permitting `<100%`).
+5. `disk_gb`: hard cache limit counting all shard, GGUF, tokenizer, and `.part` files; evicts LRU unprotected entries and fails fast if a task's required shard set cannot fit.
 
-## 6. Analytics and Reporting
+## 6. Analytics, Reporting, and Model Export
 
 - `GET /v1/studies/{study_id}/report` (`results_json`, `results_csv`, `report_html`)
-- `GET /v1/studies/{study_id}/report.html` (standalone HTML with inline SVG charts)
-- `GET /v1/studies/{study_id}/report.csv` (`perplexity_delta`, `perplexity_pct_change`, KL, refusal, composite score)
+- `GET /v1/studies/{study_id}/report.html` (standalone HTML with inline SVG charts, `Content-Security-Policy: sandbox`)
+- `GET /v1/studies/{study_id}/report.csv` (formula-sanitized CSV with `perplexity_delta`, `perplexity_pct_change`, KL, refusal, composite score, reload verification)
 - `oblit report <tracker> <study_id> --out-dir <dir>` writes `results.json`, `results.csv`, and `report.html`.
+- `oblit export <tracker> <study_id> --out-dir <dir>` downloads verified winning `edit:{winner}:p{i}` blobs from the coordinator, verifies base shards and tokenizers via SHA-256, and writes a ready-to-use HF safetensors model locally.

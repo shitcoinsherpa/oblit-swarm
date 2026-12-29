@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS studies (
     registered_by_email TEXT,
     org_pubkey TEXT,
     status TEXT NOT NULL DEFAULT 'active',
+    status_reason TEXT,
     created_at REAL NOT NULL
 );
 
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS workers (
     pubkey TEXT NOT NULL UNIQUE,
     host_id TEXT NOT NULL,
     display_name TEXT NOT NULL,
+    compute_class TEXT NOT NULL DEFAULT 'cpu',
     capabilities_json TEXT NOT NULL,
     limits_json TEXT NOT NULL,
     last_seen_at REAL NOT NULL,
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status TEXT NOT NULL,
     canonical_blob_digest TEXT,
     canonical_metrics_json TEXT,
+    epoch INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     updated_at REAL NOT NULL,
     PRIMARY KEY (study_id, task_id),
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS leases (
     task_id TEXT NOT NULL,
     worker_id TEXT NOT NULL,
     host_id TEXT NOT NULL,
+    compute_class TEXT NOT NULL DEFAULT 'cpu',
     leased_at REAL NOT NULL,
     last_heartbeat_at REAL NOT NULL,
     progress_pct REAL NOT NULL DEFAULT 0.0,
@@ -71,6 +75,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     worker_id TEXT NOT NULL,
     worker_pubkey TEXT NOT NULL,
     host_id TEXT NOT NULL,
+    compute_class TEXT NOT NULL DEFAULT 'cpu',
+    epoch INTEGER NOT NULL DEFAULT 0,
     output_digest TEXT NOT NULL,
     metrics_json TEXT NOT NULL,
     signature TEXT NOT NULL,
@@ -78,7 +84,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at REAL NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_receipts_unique_worker ON receipts(study_id, task_id, worker_id, epoch);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(study_id, status);
 CREATE INDEX IF NOT EXISTS idx_leases_active ON leases(study_id, task_id, active);
-CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(study_id, task_id);
+CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(study_id, task_id, epoch);
 """

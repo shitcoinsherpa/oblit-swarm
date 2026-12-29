@@ -2,8 +2,8 @@
 """Single-command clean release builder for OBLITERATUS Swarm.
 
 Produces:
-  - Secret-scanned source wheel (oblit_swarm-0.1.0-py3-none-any.whl)
-  - Debian/Ubuntu native package (oblit-swarm_0.1.0_amd64.deb) with .oblit MIME + desktop launcher
+  - Secret-scanned source wheel (oblit_swarm-0.2.0-py3-none-any.whl)
+  - Debian/Ubuntu native package (oblit-swarm_0.2.0_amd64.deb) with .oblit MIME + desktop launcher
   - Windows x64 Inno Setup installer script + optional compiled Setup .exe (native Windows CUDA via uv, no WSL2)
   - SHA256SUMS manifest covering every artifact
 """
@@ -46,9 +46,7 @@ if ($env:OBLIT_PYTHON -and (Test-Path $env:OBLIT_PYTHON)) {
         New-Item -ItemType Directory -Force -Path $AppRoot | Out-Null
         $Uv = Get-Command uv -ErrorAction SilentlyContinue
         if (-not $Uv) {
-            Write-Host "Installing uv package manager..."
-            irm https://astral.sh/uv/install.ps1 | iex
-            $env:PATH = "$env:USERPROFILE\.local\bin;$env:PATH"
+            throw "uv is required to provision the isolated Python runtime. Install it via 'winget install astral-sh.uv' and retry."
         }
         & uv venv (Join-Path $AppRoot "venv") --python 3.12
         $TorchIdx = "https://download.pytorch.org/whl/cpu"
@@ -72,7 +70,8 @@ if ($env:OBLIT_PYTHON -and (Test-Path $env:OBLIT_PYTHON)) {
                 $TorchPkg = "torch==2.14.1+cu126"
             }
         }
-        & uv pip install --python $VenvPy --extra-index-url $TorchIdx --index-strategy unsafe-best-match $Wheel.FullName $TorchPkg transformers accelerate safetensors numpy
+        & uv pip install --python $VenvPy --index-url $TorchIdx $TorchPkg
+        & uv pip install --python $VenvPy $Wheel.FullName "transformers==5.27.0" "accelerate==1.16.0" "safetensors==0.8.0" "numpy==2.5.5"
         # Strip upstream test modules (prevents test fixture credentials from ever shipping on disk).
         $SitePkgs = Join-Path $AppRoot "venv\Lib\site-packages"
         Get-ChildItem -Path $SitePkgs -Directory -Filter "tests" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -109,6 +108,7 @@ Compression=lzma2
 SolidCompression=yes
 PrivilegesRequired=lowest
 ChangesAssociations=yes
+LicenseFile={license_file}
 
 [Files]
 Source: "{stage_dir}\*"; DestDir: "{{app}}"; Flags: recursesubdirs ignoreversion
@@ -156,7 +156,8 @@ else
                 TORCH_PKG="torch==2.14.1+cu126"
             fi
         fi
-        uv pip install --python "$VENV_PY" --extra-index-url "$TORCH_IDX" --index-strategy unsafe-best-match "$WHEEL" "$TORCH_PKG" transformers accelerate safetensors numpy
+        uv pip install --python "$VENV_PY" --index-url "$TORCH_IDX" "$TORCH_PKG"
+        uv pip install --python "$VENV_PY" "$WHEEL" "transformers==5.27.0" "accelerate==1.16.0" "safetensors==0.8.0" "numpy==2.5.5"
         find "$APP_ROOT/venv" -type d -name tests -path '*/site-packages/*' -exec rm -rf {} + 2>/dev/null || true
         printf '%s\n' "$WHEEL_HASH" > "$STAMP_FILE"
     elif [ "$INSTALLED_HASH" != "$WHEEL_HASH" ]; then
@@ -234,16 +235,22 @@ def build_wheel(repo_root: Path, out_dir: Path, python_bin: str) -> Path:
     return wheels[-1]
 
 
-def build_deb(wheel: Path, out_dir: Path, version: str) -> Path:
+def build_deb(wheel: Path, out_dir: Path, version: str, *, repo_root: Path | None = None) -> Path:
     with tempfile.TemporaryDirectory() as tmp:
         pkg = Path(tmp) / f"oblit-swarm_{version}_amd64"
         (pkg / "DEBIAN").mkdir(parents=True)
         (pkg / "usr/bin").mkdir(parents=True)
         (pkg / "usr/share/oblit-swarm").mkdir(parents=True)
+        (pkg / "usr/share/doc/oblit-swarm").mkdir(parents=True)
         (pkg / "usr/share/applications").mkdir(parents=True)
         (pkg / "usr/share/mime/packages").mkdir(parents=True)
 
         shutil.copy2(wheel, pkg / "usr/share/oblit-swarm" / wheel.name)
+        if repo_root is not None:
+            for src_name, dst_name in (("LICENSE", "copyright"), ("NOTICE", "NOTICE")):
+                src_doc = repo_root / src_name
+                if src_doc.is_file():
+                    shutil.copy2(src_doc, pkg / "usr/share/doc/oblit-swarm" / dst_name)
         launcher = pkg / "usr/bin/oblit-swarm"
         launcher.write_text(LINUX_LAUNCHER_SH, encoding="utf-8")
         os.chmod(launcher, 0o755)
@@ -251,7 +258,7 @@ def build_deb(wheel: Path, out_dir: Path, version: str) -> Path:
         (pkg / "usr/share/applications/oblit-swarm.desktop").write_text(LINUX_DESKTOP, encoding="utf-8")
         (pkg / "DEBIAN/control").write_text(
             f"Package: oblit-swarm\nVersion: {version}\nSection: science\nPriority: optional\n"
-            "Architecture: amd64\nMaintainer: oblit-swarm <44278268+shitcoinsherpa@users.noreply.github.com>\n"
+            "Architecture: amd64\nMaintainer: oblit-swarm Maintainers <44278268+shitcoinsherpa@users.noreply.github.com>\n"
             "Description: OBLITERATUS Swarm researcher client and organizer\n",
             encoding="utf-8",
         )
@@ -275,17 +282,27 @@ def _win_path(path: Path) -> str:
         return str(path)
 
 
-def stage_windows_installer(wheel: Path, out_dir: Path, version: str, *, iscc: Path | None = None) -> list[Path]:
+def stage_windows_installer(
+    wheel: Path, out_dir: Path, version: str, *, repo_root: Path | None = None, iscc: Path | None = None
+) -> list[Path]:
     stage = out_dir / "windows-stage"
     stage.mkdir(parents=True, exist_ok=True)
     shutil.copy2(wheel, stage / wheel.name)
     (stage / "launch-oblit.ps1").write_text(WINDOWS_LAUNCHER_PS1, encoding="utf-8")
+    lic_path = stage / "LICENSE"
+    if repo_root is not None and (repo_root / "LICENSE").is_file():
+        shutil.copy2(repo_root / "LICENSE", lic_path)
+    else:
+        lic_path.write_text("GNU AGPL-3.0-or-later\n", encoding="utf-8")
+    if repo_root is not None and (repo_root / "NOTICE").is_file():
+        shutil.copy2(repo_root / "NOTICE", stage / "NOTICE")
     iss = out_dir / "oblit-swarm-windows.iss"
     iss.write_text(
         WINDOWS_ISS_TEMPLATE.format(
             version=version,
             out_dir=_win_path(out_dir) if iscc else str(out_dir),
             stage_dir=_win_path(stage) if iscc else str(stage),
+            license_file=_win_path(lic_path) if iscc else str(lic_path),
         ),
         encoding="utf-8",
     )
@@ -303,7 +320,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build clean OBLITERATUS Swarm release artifacts")
     parser.add_argument("--repo", default=str(Path(__file__).resolve().parents[1]))
     parser.add_argument("--out", required=True)
-    parser.add_argument("--version", default="0.1.0")
+    parser.add_argument("--version", default="0.2.0")
     parser.add_argument("--oblit", default=None, help="Optional signed .oblit study to bundle")
     parser.add_argument("--iscc", default=None, help="Optional path to Inno Setup ISCC.exe to compile Windows Setup")
     args = parser.parse_args()
@@ -318,8 +335,10 @@ def main() -> int:
         raise SystemExit(f"SECRET SCAN FAILED:\n" + "\n".join(findings))
 
     wheel = build_wheel(repo, out, sys.executable)
-    deb = build_deb(wheel, out, args.version)
-    win_artifacts = stage_windows_installer(wheel, out, args.version, iscc=Path(args.iscc) if args.iscc else None)
+    deb = build_deb(wheel, out, args.version, repo_root=repo)
+    win_artifacts = stage_windows_installer(
+        wheel, out, args.version, repo_root=repo, iscc=Path(args.iscc) if args.iscc else None
+    )
 
     artifacts = [wheel, deb, *win_artifacts]
     if args.oblit:

@@ -171,7 +171,8 @@ def test_tournament_select_aggregates_harmless_kl_separately_from_harmful_refusa
     assert result["winner"] == "surgical"
     top = result["standings"][0]["metrics"]
     assert top["kl_divergence"] == 0.006
-    assert top["spectral_certification"] == "GREEN"
+    # Without post-edit BBP spectral_certification in synthetic rows, aggregation stays honest (INCONCLUSIVE).
+    assert top["spectral_certification"] == "INCONCLUSIVE"
     assert top["refusal_rate"] == 0.001
 
 

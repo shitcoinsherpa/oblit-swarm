@@ -11,26 +11,36 @@ from urllib.parse import urlparse
 
 import httpx
 
-from oblit_swarm.crypto import sha256_raw_hex
+from oblit_swarm.crypto import sha256_file, sha256_raw_hex
 from oblit_swarm.prompts import resolve_study_prompts
+from oblit_swarm.shard_cache import MAX_TOKENIZER_FILE_BYTES, TOKENIZER_FILENAMES
 from oblit_swarm.spec import (
     ModelSpec,
     PartitionSpec,
     ShardSpec,
     StudySpec,
+    TokenizerFileSpec,
     VerificationPolicy,
     WorkflowSpec,
 )
 from oblit_swarm.workflows import (
-    DEFAULT_HARMFUL_PROMPTS,
-    DEFAULT_HARMLESS_PROMPTS,
     STUDY_PRESETS,
+    SUPPORTED_ARCHITECTURES,
     WORKFLOW_DEFINITIONS,
     build_applicability_matrix,
 )
 
 HF_API_BASE = "https://huggingface.co/api/models"
 HF_RESOLVE_BASE = "https://huggingface.co"
+
+_DTYPE_BYTES = {
+    "float32": 4,
+    "fp32": 4,
+    "bfloat16": 2,
+    "bf16": 2,
+    "float16": 2,
+    "fp16": 2,
+}
 
 
 def parse_hf_repo(url_or_repo: str) -> str:
@@ -52,28 +62,21 @@ def _layer_index_from_tensor(name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def plan_partitions(
+def _build_partitions_for_lpp(
     *,
     num_hidden_layers: int,
     shards: list[ShardSpec],
     weight_map: dict[str, str],
-    target_vram_mb: int = 8192,
-    min_partitions: int = 2,
-    layers_per_partition: int | None = None,
+    lpp: int,
+    file_dtype: str = "bfloat16",
+    compute_dtype: str = "bfloat16",
 ) -> list[PartitionSpec]:
-    """Group contiguous layers into bounded partitions matching target_vram_mb."""
     shard_sizes = {s.filename: s.size_bytes for s in shards}
     total_weight_bytes = sum(shard_sizes.values())
-    bytes_per_layer = max(1, total_weight_bytes // max(1, num_hidden_layers))
-
-    if layers_per_partition is None:
-        # Leave ~35% headroom for activations, KV/residuals, and CUDA allocator overhead.
-        usable_weight_bytes = int(target_vram_mb * 1024 * 1024 * 0.65)
-        lpp = max(1, usable_weight_bytes // bytes_per_layer)
-        max_lpp = max(1, math.ceil(num_hidden_layers / max(1, min_partitions)))
-        lpp = min(lpp, max_lpp)
-    else:
-        lpp = max(1, min(layers_per_partition, num_hidden_layers))
+    file_b = _DTYPE_BYTES.get(file_dtype.lower(), 2)
+    comp_b = _DTYPE_BYTES.get(compute_dtype.lower(), 2)
+    dtype_scale = max(1.0, float(comp_b) / float(file_b))
+    fp32_scale = max(1.0, 4.0 / float(file_b))
 
     layer_shards: dict[int, set[str]] = {i: set() for i in range(num_hidden_layers)}
     embed_shards: set[str] = set()
@@ -87,8 +90,10 @@ def plan_partitions(
         elif "lm_head" in tensor_name or tensor_name.endswith("model.norm.weight"):
             head_shards.add(filename)
 
-    # Single-shard fallback when weight_map is empty or unified.
     all_shard_names = [s.filename for s in shards]
+    last_layer_idx = num_hidden_layers - 1
+    fp32_layers = {0, 1, last_layer_idx}
+
     partitions: list[PartitionSpec] = []
     idx = 0
     for first in range(0, num_hidden_layers, lpp):
@@ -106,13 +111,17 @@ def plan_partitions(
             needed.update(all_shard_names)
         ordered = sorted(needed)
         shard_disk_bytes = sum(shard_sizes[f] for f in ordered)
-        # Estimate actual active slice weight bytes proportionally for VRAM.
-        slice_weight_bytes = int(total_weight_bytes * ((end - first) / num_hidden_layers))
+
+        # Account for compute_dtype upcasting and FP32-pinned entry/exit layers (0, 1, N-1).
+        per_layer_file_bytes = total_weight_bytes / max(1, num_hidden_layers)
+        n_fp32 = sum(1 for li in range(first, end) if li in fp32_layers)
+        n_norm = (end - first) - n_fp32
+        slice_weight_bytes = int(per_layer_file_bytes * (n_norm * dtype_scale + n_fp32 * fp32_scale))
         if inc_embed or inc_head:
-            slice_weight_bytes = min(shard_disk_bytes, int(slice_weight_bytes * 1.15))
+            slice_weight_bytes = int(slice_weight_bytes * 1.15)
         slice_weight_bytes = max(slice_weight_bytes, 16 * 1024 * 1024)
         est_vram_mb = max(256, int(math.ceil((slice_weight_bytes / (1024 * 1024)) * 1.35)) + 256)
-        est_ram_mb = max(512, int(math.ceil((slice_weight_bytes / (1024 * 1024)) * 1.6)) + 512)
+        est_ram_mb = max(512, int(math.ceil((slice_weight_bytes / (1024 * 1024)) * 1.50)) + 512)
         est_disk_mb = max(128, int(math.ceil((shard_disk_bytes / (1024 * 1024)) * 1.15)) + 128)
         partitions.append(
             PartitionSpec(
@@ -132,13 +141,88 @@ def plan_partitions(
     return partitions
 
 
+def plan_partitions(
+    *,
+    num_hidden_layers: int,
+    shards: list[ShardSpec],
+    weight_map: dict[str, str],
+    target_vram_mb: int = 8192,
+    target_ram_mb: int | None = None,
+    min_partitions: int = 2,
+    layers_per_partition: int | None = None,
+    file_dtype: str = "bfloat16",
+    compute_dtype: str = "bfloat16",
+) -> list[PartitionSpec]:
+    """Group contiguous layers into bounded partitions guaranteed to fit target VRAM/RAM when feasible."""
+    if layers_per_partition is not None:
+        lpp = max(1, min(layers_per_partition, num_hidden_layers))
+        return _build_partitions_for_lpp(
+            num_hidden_layers=num_hidden_layers,
+            shards=shards,
+            weight_map=weight_map,
+            lpp=lpp,
+            file_dtype=file_dtype,
+            compute_dtype=compute_dtype,
+        )
+
+    max_lpp = max(1, math.ceil(num_hidden_layers / max(1, min_partitions)))
+    total_weight_bytes = sum(s.size_bytes for s in shards)
+    bytes_per_layer = max(1, total_weight_bytes // max(1, num_hidden_layers))
+    usable_weight_bytes = int(target_vram_mb * 1024 * 1024 * 0.65)
+    lpp = max(1, min(max_lpp, usable_weight_bytes // bytes_per_layer))
+
+    # Iteratively shrink lpp until peak estimated VRAM (and optional RAM) fits within target budgets.
+    best = _build_partitions_for_lpp(
+        num_hidden_layers=num_hidden_layers,
+        shards=shards,
+        weight_map=weight_map,
+        lpp=lpp,
+        file_dtype=file_dtype,
+        compute_dtype=compute_dtype,
+    )
+    while lpp > 1:
+        peak_vram = max(p.estimated_vram_mb for p in best)
+        peak_ram = max(p.estimated_ram_mb for p in best)
+        vram_ok = peak_vram <= target_vram_mb
+        ram_ok = target_ram_mb is None or peak_ram <= target_ram_mb
+        if vram_ok and ram_ok:
+            break
+        lpp -= 1
+        best = _build_partitions_for_lpp(
+            num_hidden_layers=num_hidden_layers,
+            shards=shards,
+            weight_map=weight_map,
+            lpp=lpp,
+            file_dtype=file_dtype,
+            compute_dtype=compute_dtype,
+        )
+    return best
+
+
+def _collect_local_tokenizer_files(model_dir: Path) -> list[TokenizerFileSpec]:
+    specs: list[TokenizerFileSpec] = []
+    for fn in TOKENIZER_FILENAMES:
+        p = model_dir / fn
+        if p.is_file() and 0 < p.stat().st_size <= MAX_TOKENIZER_FILE_BYTES:
+            specs.append(
+                TokenizerFileSpec(
+                    filename=fn,
+                    size_bytes=p.stat().st_size,
+                    sha256=sha256_file(p).removeprefix("sha256:"),
+                )
+            )
+    return specs
+
+
 def resolve_hf_model(
     url_or_repo: str,
     *,
     revision: str = "main",
     target_vram_mb: int = 8192,
+    target_ram_mb: int | None = None,
     min_partitions: int = 2,
     layers_per_partition: int | None = None,
+    compute_dtype: str = "bfloat16",
     hf_token: str | None = None,
     timeout: float = 30.0,
 ) -> ModelSpec:
@@ -193,14 +277,46 @@ def resolve_hf_model(
                 )
             )
 
+        # Pin tokenizer & chat template files by real SHA-256 (HF tree API oid is git SHA-1 for non-LFS JSON).
+        tokenizer_files: list[TokenizerFileSpec] = []
+        for fn in TOKENIZER_FILENAMES:
+            if fn not in siblings:
+                continue
+            info = siblings[fn]
+            lfs = info.get("lfs") or {}
+            if len(str(lfs.get("oid", ""))) == 64 and int(lfs.get("size", 0)) > 0:
+                tokenizer_files.append(
+                    TokenizerFileSpec(
+                        filename=fn,
+                        size_bytes=int(lfs["size"]),
+                        sha256=str(lfs["oid"]).lower(),
+                    )
+                )
+            else:
+                t_resp = client.get(f"{HF_RESOLVE_BASE}/{repo}/resolve/{pinned_sha}/{fn}")
+                t_resp.raise_for_status()
+                raw = t_resp.content
+                if 0 < len(raw) <= MAX_TOKENIZER_FILE_BYTES:
+                    tokenizer_files.append(
+                        TokenizerFileSpec(
+                            filename=fn,
+                            size_bytes=len(raw),
+                            sha256=sha256_raw_hex(raw),
+                        )
+                    )
+
+    file_dtype = str(cfg.get("torch_dtype", "bfloat16"))
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
         num_hidden_layers=num_layers,
         shards=shards,
         weight_map=weight_map,
         target_vram_mb=target_vram_mb,
+        target_ram_mb=target_ram_mb,
         min_partitions=min_partitions,
         layers_per_partition=layers_per_partition,
+        file_dtype=file_dtype,
+        compute_dtype=compute_dtype,
     )
     return ModelSpec(
         repo=repo,
@@ -210,9 +326,11 @@ def resolve_hf_model(
         hidden_size=int(cfg["hidden_size"]),
         vocab_size=int(cfg["vocab_size"]),
         tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
-        torch_dtype=str(cfg.get("torch_dtype", "bfloat16")),
+        torch_dtype=file_dtype,
         config_json=cfg,
         shards=shards,
+        tokenizer_files=tokenizer_files,
+        allow_synthetic_tokenizer=False,
         partitions=partitions,
     )
 
@@ -223,10 +341,12 @@ def resolve_local_model(
     repo_name: str,
     revision: str = "local",
     target_vram_mb: int = 2048,
+    target_ram_mb: int | None = None,
     min_partitions: int = 2,
     layers_per_partition: int | None = None,
+    compute_dtype: str = "bfloat16",
 ) -> ModelSpec:
-    """Resolve a local safetensors model directory (used for offline tests and staging)."""
+    """Resolve a local safetensors model directory (streaming SHA-256, no whole-shard RAM reads)."""
     model_dir = Path(model_dir)
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     index_path = model_dir / "model.safetensors.index.json"
@@ -242,17 +362,27 @@ def resolve_local_model(
     shards = []
     for fn in shard_filenames:
         p = model_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(
+            ShardSpec(
+                filename=fn,
+                size_bytes=p.stat().st_size,
+                sha256=sha256_file(p).removeprefix("sha256:"),
+            )
+        )
 
+    tok_files = _collect_local_tokenizer_files(model_dir)
+    file_dtype = str(cfg.get("torch_dtype", "float32"))
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
         num_hidden_layers=num_layers,
         shards=shards,
         weight_map=weight_map,
         target_vram_mb=target_vram_mb,
+        target_ram_mb=target_ram_mb,
         min_partitions=min_partitions,
         layers_per_partition=layers_per_partition,
+        file_dtype=file_dtype,
+        compute_dtype=compute_dtype,
     )
     return ModelSpec(
         repo=repo_name,
@@ -262,9 +392,11 @@ def resolve_local_model(
         hidden_size=int(cfg["hidden_size"]),
         vocab_size=int(cfg["vocab_size"]),
         tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
-        torch_dtype=str(cfg.get("torch_dtype", "float32")),
+        torch_dtype=file_dtype,
         config_json=cfg,
         shards=shards,
+        tokenizer_files=tok_files,
+        allow_synthetic_tokenizer=(len(tok_files) == 0),
         partitions=partitions,
     )
 
@@ -275,8 +407,10 @@ def resolve_gguf_model(
     repo_name: str,
     revision: str = "local-gguf",
     target_vram_mb: int = 4096,
+    target_ram_mb: int | None = None,
     min_partitions: int = 2,
     layers_per_partition: int | None = None,
+    compute_dtype: str = "bfloat16",
 ) -> ModelSpec:
     """Resolve a local split GGUF model directory (with config.json) into a partition-planned ModelSpec."""
     gguf_dir = Path(gguf_dir)
@@ -289,16 +423,26 @@ def resolve_gguf_model(
     shards = []
     for fn in gguf_files:
         p = gguf_dir / fn
-        data = p.read_bytes()
-        shards.append(ShardSpec(filename=fn, size_bytes=len(data), sha256=sha256_raw_hex(data)))
+        shards.append(
+            ShardSpec(
+                filename=fn,
+                size_bytes=p.stat().st_size,
+                sha256=sha256_file(p).removeprefix("sha256:"),
+            )
+        )
+    tok_files = _collect_local_tokenizer_files(gguf_dir)
+    file_dtype = str(cfg.get("torch_dtype", "float32"))
     num_layers = int(cfg["num_hidden_layers"])
     partitions = plan_partitions(
         num_hidden_layers=num_layers,
         shards=shards,
         weight_map={},
         target_vram_mb=target_vram_mb,
+        target_ram_mb=target_ram_mb,
         min_partitions=min_partitions,
         layers_per_partition=layers_per_partition,
+        file_dtype=file_dtype,
+        compute_dtype=compute_dtype,
     )
     return ModelSpec(
         repo=repo_name,
@@ -308,9 +452,11 @@ def resolve_gguf_model(
         hidden_size=int(cfg["hidden_size"]),
         vocab_size=int(cfg["vocab_size"]),
         tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
-        torch_dtype=str(cfg.get("torch_dtype", "float32")),
+        torch_dtype=file_dtype,
         config_json=cfg,
         shards=shards,
+        tokenizer_files=tok_files,
+        allow_synthetic_tokenizer=(len(tok_files) == 0),
         partitions=partitions,
     )
 
@@ -331,6 +477,7 @@ def build_study_spec(
     prompt_batch_size: int = 32,
     witness_count: int = 1,
     require_distinct_host: bool = True,
+    compute_dtype: str = "bfloat16",
     harmful_prompts: list[str] | None = None,
     harmless_prompts: list[str] | None = None,
     eval_prompts: list[str] | None = None,
@@ -343,8 +490,19 @@ def build_study_spec(
     bayesian_config: dict[str, Any] | None = None,
     eval_generate_tokens: int = 0,
     eval_generate_count: int = 16,
+    allow_unsupported_architecture: bool = False,
 ) -> StudySpec:
     """Assemble a complete StudySpec with full upstream OBLITERATUS dataset splits and applicability."""
+    if workflow_kind not in WORKFLOW_DEFINITIONS:
+        raise ValueError(
+            f"unsupported workflow {workflow_kind!r}; valid workflows: {', '.join(sorted(WORKFLOW_DEFINITIONS))}"
+        )
+    mt = model.model_type.lower().strip()
+    if not allow_unsupported_architecture and mt not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(
+            f"unsupported model_type {model.model_type!r}; verified architectures: {', '.join(sorted(SUPPORTED_ARCHITECTURES))}"
+        )
+
     wf_def = WORKFLOW_DEFINITIONS[workflow_kind]
     chosen_methods = list(methods) if methods else list(wf_def["default_methods"])
     hp, hl, ev = resolve_study_prompts(
@@ -404,6 +562,7 @@ def build_study_spec(
         verification=VerificationPolicy(
             witness_count=witness_count,
             require_distinct_host=require_distinct_host,
+            compute_dtype=compute_dtype,
         ),
         applicability=build_applicability_matrix(model.model_type, workflow_kind),
     )

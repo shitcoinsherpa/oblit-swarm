@@ -66,10 +66,19 @@ def _build_sharded_qwen2_model(model_dir: Path) -> Path:
 
 
 class _LiveCoordinator:
-    def __init__(self, data_dir: Path, mirror_dir: Path, stale_s: float = 180.0) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        mirror_dir: Path,
+        stale_s: float = 180.0,
+    ) -> None:
         self.port = _free_port()
         self.url = f"http://127.0.0.1:{self.port}"
-        self.app = create_coordinator_app(data_dir, mirror_dir=mirror_dir, stale_lease_seconds=stale_s)
+        self.app = create_coordinator_app(
+            data_dir,
+            mirror_dir=mirror_dir,
+            stale_lease_seconds=stale_s,
+        )
         self.config = uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="error")
         self.server = uvicorn.Server(self.config)
         self.thread = threading.Thread(target=self.server.run, daemon=True)
@@ -97,12 +106,12 @@ def test_full_two_host_tournament_restart_and_reload(tmp_path: Path) -> None:
     try:
         # 1. Author and sign .oblit through Organizer GUI API.
         gui_app = create_gui_app(tmp_path / "organizer-desktop")
-        gui_client = TestClient(gui_app)
+        gui_client = TestClient(gui_app, headers={"X-Oblit-Gui-Token": gui_app.state.gui_token})
 
         prev = gui_client.post(
             "/api/author/preview",
             json={
-                "hf_url": "example/Sharded-Qwen2-Test",
+                "hf_url": "TestOrg/Sharded-Qwen2-Test",
                 "workflow_kind": "tournament",
                 "methods": ["failspy", "surgical"],
                 "n_prompts": 8,
@@ -121,7 +130,7 @@ def test_full_two_host_tournament_restart_and_reload(tmp_path: Path) -> None:
         signed = gui_client.post(
             "/api/author/sign",
             json={
-                "hf_url": "example/Sharded-Qwen2-Test",
+                "hf_url": "TestOrg/Sharded-Qwen2-Test",
                 "workflow_kind": "tournament",
                 "methods": ["failspy", "surgical"],
                 "n_prompts": 8,
@@ -141,7 +150,8 @@ def test_full_two_host_tournament_restart_and_reload(tmp_path: Path) -> None:
         assert oblit_file.stat().st_size < 32_768
 
         # 2. Fresh researcher opens the exact signed .oblit via GUI API.
-        res_gui = TestClient(create_gui_app(tmp_path / "researcher-desktop"))
+        res_app = create_gui_app(tmp_path / "researcher-desktop")
+        res_gui = TestClient(res_app, headers={"X-Oblit-Gui-Token": res_app.state.gui_token})
         opened = res_gui.post("/api/study/open", json={"path": str(oblit_file)})
         assert opened.status_code == 200
         assert opened.json()["requirements"]["partition_count"] == 2
@@ -238,7 +248,7 @@ def test_stale_lease_reaper_recovers_crashed_worker(tmp_path: Path) -> None:
     from oblit_swarm.hf_planner import build_study_spec, resolve_local_model
     from oblit_swarm.spec import RoutingBlock, sign_study
 
-    model = resolve_local_model(model_dir, repo_name="example/Reap-Test", target_vram_mb=512)
+    model = resolve_local_model(model_dir, repo_name="TestOrg/Reap-Test", target_vram_mb=512)
     spec = build_study_spec(title="Reap Test", model=model, workflow_kind="probe", witness_count=1)
     study = sign_study(spec, RoutingBlock(trackers=["https://local.test"]), KeyPair.generate())
 
